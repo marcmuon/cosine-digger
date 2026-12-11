@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import closing
+from contextvars import ContextVar
 from datetime import datetime, time, timedelta, timezone
 import logging
 from pathlib import Path
@@ -18,6 +19,8 @@ _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 logger = logging.getLogger(__name__)
 # Allow a normal YouTube verification (up to 20 seconds) to finish on exit.
 STOP_TIMEOUT_S = 30
+# Only work running on the embedded scheduler sees its shutdown signal.
+scheduler_stop: ContextVar[threading.Event | None] = ContextVar("scheduler_stop", default=None)
 
 
 def latest_occurrence(job: str, cfg: AppConfig, now: datetime) -> datetime:
@@ -232,6 +235,7 @@ class SchedulerLoop:
                 )
 
     def _run(self) -> None:
+        scheduler_stop.set(self._stop)
         while not self._stop.is_set():
             try:
                 with closing(storage.connect(self.db_path)) as conn:

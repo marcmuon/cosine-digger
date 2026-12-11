@@ -50,12 +50,9 @@ def _probe_queries(queries: list[tuple[str, str]], limit: int) -> dict[str, Any]
                 "resolved": False,
                 "match": None,
             }
-            try:
-                results = client.search(query, limit=3)
-            except CosineClientError as exc:
-                item["error"] = str(exc)
-                items.append(item)
-                continue
+            # A failed request tells us nothing about the catalogue. Report
+            # the provider error instead of diagnosing a missing recording.
+            results = client.search(query, limit=3)
 
             candidates = []
             for result in results:
@@ -78,16 +75,17 @@ def _probe_queries(queries: list[tuple[str, str]], limit: int) -> dict[str, Any]
                     matched_ids.add(str(match["id"]))
             items.append(item)
 
-    diagnosis = "healthy"
-    if queries:
-        ratio = resolved_count / min(len(queries), limit)
-        if resolved_count < 3 or ratio < 0.4:
+    diagnosis = "no_queries"
+    if items:
+        diagnosis = "healthy"
+        ratio = resolved_count / len(items)
+        if resolved_count < min(3, len(items)) or ratio < 0.4:
             diagnosis = "thin_or_poorly_indexed"
-        elif matched_ids and len(matched_ids) <= max(1, resolved_count // 3):
+        elif matched_ids and len(matched_ids) <= resolved_count // 3:
             diagnosis = "repeat_heavy"
 
     return {
-        "inspected_count": min(len(queries), limit),
+        "inspected_count": len(items),
         "resolved_count": resolved_count,
         "unique_match_count": len(matched_ids),
         "diagnosis": diagnosis,

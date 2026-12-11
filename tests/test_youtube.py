@@ -152,6 +152,41 @@ def test_replace_removes_every_occurrence_by_set_video_id(provider):
     assert report.added == ["new", "old"]
 
 
+def test_shutdown_while_reading_a_scheduled_playlist_leaves_tracks_and_ledger_alone(
+        provider, monkeypatch, tmp_path):
+    from contextlib import closing
+    from cosine_digger import api, schedule, storage
+    from cosine_digger.config import AppConfig
+    from cosine_digger.models import Track
+
+    cfg = AppConfig(home=tmp_path, db_path=tmp_path / "taste.db")
+    sink = youtube.YTMusicSink(lambda: provider)
+    sink.replace_playlist("Digger Daily", ["old"])
+    provider.calls.clear()
+    read = provider.get_playlist
+
+    def stop_before_read_returns(*args, **kwargs):
+        playlist = read(*args, **kwargs)
+        loop.stop()
+        return playlist
+
+    def run(*_):
+        track = Track(id="new", name="New", artist="Artist", track="New", video_id="new")
+        with closing(api.open_db(cfg.db_path)) as conn:
+            api.export([api.Pick(track, 1, "test")], "Digger Daily", sink=sink, conn=conn)
+        return "exported"
+
+    monkeypatch.setattr(provider, "get_playlist", stop_before_read_returns)
+    loop = schedule.SchedulerLoop(cfg, run, cfg.db_path)
+    loop.start()
+    loop._thread.join(timeout=5)
+    loop.stop()
+    assert [call[0] for call in provider.calls] == ["read"]
+    with closing(api.open_db(cfg.db_path)) as conn:
+        assert not storage.served_keys(conn)
+        assert conn.execute("SELECT status FROM job_runs").fetchall() == [("error",)]
+
+
 def test_a_keyed_playlist_is_found_by_its_key_not_its_title(provider):
     store = {}
     sink = youtube.YTMusicSink(lambda: provider, store)

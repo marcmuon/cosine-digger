@@ -10,7 +10,8 @@ from typer.testing import CliRunner
 from cosine_digger.cli import app
 
 
-def test_probe_release_and_look_up_a_track(monkeypatch, tmp_path):
+@pytest.mark.parametrize("status", [200, 401, 500])
+def test_probe_release_and_look_up_a_track(monkeypatch, tmp_path, status):
     monkeypatch.setenv("COSINE_DIGGER_HOME", str(tmp_path))
     monkeypatch.setenv("COSINE_API_TOKEN", "fixture-key")
     monkeypatch.setattr("cosine_digger.discogs.pace", lambda: None)
@@ -23,6 +24,8 @@ def test_probe_release_and_look_up_a_track(monkeypatch, tmp_path):
             return httpx.Response(200, json=payload)
         assert request.url.path.endswith("/search")
         queries.append(request.url.params["q"])
+        if status != 200:
+            return httpx.Response(status, json={"message": "private provider detail"})
         track = {"artist": "Theo Parrish", "name": "Falling", "track": "Falling", "id": "song-1"}
         return httpx.Response(200, json={"data": [track]})
 
@@ -30,11 +33,18 @@ def test_probe_release_and_look_up_a_track(monkeypatch, tmp_path):
     result = CliRunner().invoke(
         app, ["probe", "https://www.discogs.com/release/12345", "--limit", "1", "--with-cosine"]
     )
+    if status != 200:
+        assert result.exit_code == 1
+        assert ("Unauthorized" if status == 401 else "500") in result.stderr
+        assert not result.stdout
+        assert "private provider detail" not in result.output
+        return
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
     assert report["kind"] == "release"
     assert [track["title"] for track in report["tracks"]] == ["Falling"]
     assert queries == ["Theo Parrish Falling"]
+    assert report["cosine_probe"]["diagnosis"] == "healthy"
     assert report["cosine_probe"]["items"][0]["match"]["id"] == "song-1"
 
 

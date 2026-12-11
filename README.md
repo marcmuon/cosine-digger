@@ -4,21 +4,19 @@
 
 Digger finds tracks that sound like one you love and plays them while you dig. It runs on your Mac or Linux computer and opens in your browser.
 
-Version 0.4.0 is in development. Install Git and [uv](https://docs.astral.sh/uv/), then run these commands in Terminal. uv installs Python if needed and uses the dependency versions in this checkout.
+Version 0.4.0 is in development. Install Git and [uv](https://docs.astral.sh/uv/), then run these commands in Terminal. uv installs Python 3.12 if needed and uses the dependency versions in this checkout.
 
 ```sh
 git clone https://github.com/marcmuon/cosine-digger.git
 cd cosine-digger
-uv sync --locked
+uv sync --locked --python 3.12
 . .venv/bin/activate
 cosine-digger start
 ```
 
-In a new Terminal, go back to the checkout and run `. .venv/bin/activate` before using the commands below. You can also run a single command there with `uv run --locked cosine-digger status`.
+Your browser opens and asks for a cosine.club API key. Create a free account at [cosine.club](https://cosine.club) and copy the key from your [account page](https://cosine.club/account/api). With only that key you can search, dig, play and keep tracks.
 
-Your browser then asks for one thing: a cosine.club API key. Accounts are free: make one at [cosine.club](https://cosine.club) and copy the key from your [account page](https://cosine.club/account/api). With only that key you can search, dig, play and keep tracks.
-
-Digger keeps running after you close Terminal or the browser.
+Digger keeps running after you close Terminal or the browser. In a new Terminal, go back to the checkout and run `. .venv/bin/activate` before using the commands below. You can also run a single command there with `uv run --locked cosine-digger status`.
 
 ```text
 cosine-digger stop     stops it
@@ -271,7 +269,7 @@ uv run --no-sync ruff format --check \
   src/cosine_digger/commands/{_browser,probe,serve}.py src/cosine_digger/web/app.py tests/test_probe.py
 ```
 
-Ruff checks Python errors across the repository. Formatting and type checks start with the modules above. The full test run includes all 13 scripted browser journeys. The macOS job also checks Chrome login with synthetic cookies. See [iOS tests](ios/README.md#tests) for the companion app.
+Ruff checks Python errors across the repository. Formatting and type checks start with the modules above. CI also uses Node to check the browser scripts for syntax errors. The full test run includes all 13 scripted browser journeys. The macOS job also checks Chrome login with synthetic cookies. See [iOS tests](ios/README.md#tests) for the companion app.
 
 For individual checks, use these commands from a checkout with an existing Digger database.
 
@@ -290,7 +288,7 @@ In the checkout, stop Digger before updating so the next start uses the new vers
 . .venv/bin/activate
 cosine-digger stop
 git pull --ff-only
-uv sync --locked
+uv sync --locked --python 3.12
 cosine-digger start
 ```
 

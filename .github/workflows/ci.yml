@@ -27,6 +27,7 @@ jobs:
         run: |
           sh -n scripts/start.sh
           uv run --no-sync python - <<'PY'
+          from datetime import date
           import os
           from pathlib import Path
           import re
@@ -40,6 +41,8 @@ jobs:
           match = re.fullmatch(rf"## \[{re.escape(version)}\] - (Unreleased|\d{{4}}-\d{{2}}-\d{{2}})", heading)
           if not match:
               raise SystemExit(f"First changelog entry must be for {version}")
+          if match[1] != "Unreleased":
+              date.fromisoformat(match[1])
           if os.environ["GITHUB_REF_TYPE"] == "tag":
               if os.environ["GITHUB_REF_NAME"] != f"v{version}" or match[1] == "Unreleased":
                   raise SystemExit(f"Release requires tag v{version} and a dated changelog entry")
@@ -50,6 +53,12 @@ jobs:
             src/cosine_digger/{chrome_login,companion,config,discogs_probe,schedule}.py \
             src/cosine_digger/commands/{_browser,probe,serve}.py src/cosine_digger/web/app.py tests/test_probe.py
       - run: uv run --no-sync mypy
+      - name: Check browser JavaScript syntax
+        run: |
+          for file in src/cosine_digger/web/static/*.js; do
+            echo "$file"
+            node --input-type=module --check < "$file"
+          done
 
   test:
     runs-on: ${{ matrix.os }}

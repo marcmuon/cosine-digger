@@ -41,6 +41,15 @@ class YouTubeExportError(RuntimeError):
         self.changed = changed
 
 
+def check_export_allowed() -> None:
+    """Don't start replacing a playlist while the embedded scheduler is stopping."""
+    from .schedule import scheduler_stop
+
+    stop = scheduler_stop.get()
+    if stop is not None and stop.is_set():
+        raise YouTubeExportError("Shutdown cancelled the scheduled export.", changed=False)
+
+
 def _not_found(exc: Exception) -> bool:
     return isinstance(exc, ytmusicapi.exceptions.YTMusicServerError) and "HTTP 404" in str(exc)
 
@@ -704,6 +713,8 @@ class YTMusicSink:
                 del self.id_store[key]
                 playlist_id = None
                 existing = None
+        # The initial playlist read can outlast a shutdown request.
+        check_export_allowed()
         created = not playlist_id
         if created:
             try:
@@ -728,10 +739,15 @@ class YTMusicSink:
                 ]
                 if any(not item["setVideoId"] for item in items):
                     raise ValueError("Playlist item lacks its removal ID")
+                # Recheck after any privacy update. Once removals start,
+                # finish adding the replacements within the drain window.
+                check_export_allowed()
                 removing = True
                 for start in range(0, len(items), 50):
                     if not _succeeded(self.ytm.remove_playlist_items(playlist_id, items[start:start + 50])):
                         raise RuntimeError("Playlist removal failed")
+        except YouTubeExportError:
+            raise
         except Exception:
             if not removing:  # failed before any track was touched
                 raise YouTubeExportError(

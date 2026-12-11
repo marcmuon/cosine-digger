@@ -30,7 +30,7 @@ A relaunch around your taste profile: a local app, YouTube Music playlists that 
 
 ### Changed
 - Unhandled requests log the route and stack locations without exposing exception text. External helpers run without Digger API keys.
-- Shutdown waits up to 30 seconds for the scheduler and warns if a playlist may be incomplete. Manual exports still finish before exit.
+- Shutdown waits up to 30 seconds for the scheduler and warns if a playlist may be incomplete. The scheduler runs lookups one at a time and stops before starting a new playlist replacement. Manual exports still finish before exit.
 - Dig exports use the existing job history to recognize duplicate sends.
 - YouTube Music export now uses ytmusicapi browser-header login (`youtube login`), replaces playlists in place and verifies membership by re-reading them.
 - Existing taste DBs migrate in place (versioned migrations, WAL).
