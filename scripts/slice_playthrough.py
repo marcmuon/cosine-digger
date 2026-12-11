@@ -3,7 +3,7 @@
 # ///
 """Complete slice journeys through the CLI, HTTP, SQLite and mounted player.
 
-Run with uv after uv sync --frozen --extra dev. The PEP 723 environment owns
+Run with uv after uv sync --locked --extra dev --extra browser. The PEP 723 environment owns
 Playwright; the CLI subprocess uses the repository's synced environment.
 """
 
@@ -29,7 +29,6 @@ import threading
 import time
 import traceback
 from urllib.request import ProxyHandler, build_opener
-from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -121,6 +120,11 @@ def fixture_cli(arguments):
             return httpx.Response(429,headers={'Retry-After':'2'},json={'code':'RATE_LIMITED','retry_after_s':2})
         return original_cosine(request)
     fixture._cosine=cosine_response
+
+    # Reserve the reply pipe for controls. An access log written between the
+    # JSON and its newline would otherwise corrupt the reply and stop the reader.
+    replies = sys.stdout
+    sys.stdout = sys.stderr
 
     def controls():
         for line in sys.stdin:
@@ -233,9 +237,10 @@ def fixture_cli(arguments):
                     result=True
                 else:
                     raise RunFailure("Unknown harness control")
-                print("SLICE-CONTROL " + json.dumps({"id":message["id"],"ok": True, "result": result}), flush=True)
+                print("SLICE-CONTROL " + json.dumps({"id":message["id"],"ok": True, "result": result}),
+                      file=replies, flush=True)
             except Exception:
-                print("SLICE-CONTROL " + json.dumps({"id":message.get("id"),"ok":False}), flush=True)
+                print("SLICE-CONTROL " + json.dumps({"id":message.get("id"),"ok":False}), file=replies, flush=True)
 
     threading.Thread(target=controls, daemon=True).start()
     app(args=arguments)
@@ -260,7 +265,7 @@ class Sandbox:
         self.process = subprocess.Popen(command, cwd=self.directory, env=self.environment,
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                         text=True, bufsize=1)
-        # Drain CLI logs continuously: a full stdout pipe would block uvicorn.
+        # Read control replies continuously. Live mode sends CLI logs here instead.
         def drain(pipe):
             for line in pipe:
                 if line.startswith("SLICE-CONTROL "):
@@ -298,6 +303,23 @@ class Sandbox:
                 raise RunFailure("Temporary fixture control rejected operation")
         raise RunFailure("Temporary fixture control did not acknowledge")
 
+    def wait_for_fixture_jobs(self):
+        # Closing the browser can leave a provider job running. Give it the
+        # normal fixture stall window, separately from the process-exit check.
+        opener = build_opener(ProxyHandler({}))
+        deadline = time.monotonic() + STEP_STALL_SECONDS
+        remaining = None
+        while time.monotonic() < deadline and self.process.poll() is None:
+            try:
+                with opener.open(self.url + "/api/health", timeout=1) as response:
+                    remaining = json.load(response)["jobs"]
+            except (OSError, ValueError, KeyError):
+                remaining = None
+            if remaining == 0:
+                break
+            time.sleep(0.1)
+        check(self.report, None, "fixture jobs finished before shutdown", 0, remaining)
+
     def stop(self, *, crash=False):
         if self.process is None:
             return
@@ -323,6 +345,8 @@ class Sandbox:
                                 self.control("release-all")
                             except (RunFailure, OSError):
                                 check(self.report, None, "fixture release acknowledged", True, False)
+                            else:
+                                self.wait_for_fixture_jobs()
                         process.terminate()
                 try:
                     process.wait(timeout=15)
@@ -504,7 +528,7 @@ def sandbox_server(source, report, *, live=False, env_file=None):
             (home / "settings.json").write_text(json.dumps({"daily_size": 10, "weekly_size": 15}))
             executable = ROOT / ".venv" / "bin" / "cosine-digger"
             if not executable.is_file():
-                raise RunFailure("Repository environment missing; run uv sync --frozen --extra dev")
+                raise RunFailure("Repository environment missing; run uv sync --locked --extra dev --extra browser")
             port = free_port()
             report["framework"].update({"port": port, "scheduler": False, "backup_method": "sqlite3.Connection.backup",
                                         "fixture_gate": not live, "stub_gate": not live})
@@ -1479,7 +1503,7 @@ def trail_group(page,server,directory,report):
     page.locator(".trail-kept-row").first.click()
     check(report,group,"kept navigation uses track token",True,page.evaluate("store.getState().ui.route.sel.startsWith('track:')"))
     screenshot(page,directory,report,"SS40-1440",group=group)
-    second=start_fixture(page,server,"seed-b")
+    start_fixture(page,server,"seed-b")
     check(report,group,"other dig names playing source and no local playing marker",[True,0],
           ["from " in page.locator("#lcd-from").inner_text(),page.locator(".trail-playing:not([hidden])").count()])
     page.get_by_role("button",name="Switch dig",exact=True).click()
@@ -1581,7 +1605,7 @@ def failure_checks(page,server,directory,report):
         text=page.locator("#stepmap-region").inner_text()+page.locator("#inspector-region").inner_text()
         check(report,group,name+" state copy and no fabricated hub",[True,0],[expected in text,len(snapshot(page,identity)["snapshot"]["hubs"])])
         screenshot(page,directory,report,"PT09-"+name+"-1440",group=group)
-    unindexed=start_fixture(page,server,"unindexed")
+    start_fixture(page,server,"unindexed")
     check(report,group,"unindexed file names substitute recordings",True,"Your file '" in page.locator("#step-region").inner_text() and "Using" in page.locator("#step-region").inner_text())
     screenshot(page,directory,report,"SS22-1440",group=group)
     missing=start_fixture(page,server,"missing")

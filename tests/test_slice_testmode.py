@@ -16,7 +16,7 @@ import pytest
 import requests
 from fastapi.testclient import TestClient
 
-from cosine_digger import api, chain, client, discogs, seeds, storage, taste
+from cosine_digger import api, chain, client, discogs, seeds, storage
 from cosine_digger.config import AppConfig, load_config
 from cosine_digger.models import Track
 from cosine_digger.playlists import load_exclusions

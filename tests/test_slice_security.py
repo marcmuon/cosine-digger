@@ -24,7 +24,7 @@ from cosine_digger.slice_types import Point
 from cosine_digger.web import connections
 from cosine_digger.web.app import create_app
 from cosine_digger.web.slice_testmode import FixtureConfigurationError, SliceFixtures
-from tests.test_slice_api import slice_app, root, finished, from_pick
+from tests.test_slice_api import slice_app, root, finished, from_pick  # noqa: F401
 from tests.test_slice_streaming import eventually
 
 
@@ -123,7 +123,7 @@ def test_durable_snapshots_journal_search_and_admission_errors_are_safe(slice_ap
     text = "Cookie: fixture-discogs-key\nBearer fixture-cosine-key"
     seed = world.providers.point("seed-a").model_copy(update={"name": text})
     initial = root(world, [seed], "Authorization: synthetic-request-secret")
-    snap = finished(world, initial)
+    finished(world, initial)
     surfaces = [world.http.get(f"/api/steps/{initial['step_id']}").text,
                 world.http.get(f"/api/digs/{initial['dig_id']}").text,
                 world.http.get(f"/api/jobs/{initial['job_id']}").text,

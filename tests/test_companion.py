@@ -238,7 +238,13 @@ def test_the_link_names_this_computer_on_its_tailnet_while_tailscale_runs(tmp_pa
     status = tmp_path / "status.json"
     fake = tmp_path / "bin" / "tailscale"
     fake.parent.mkdir()
-    fake.write_text('#!/bin/sh\n[ "$1 $2" = "status --json" ] && cat "$TAILSCALE_STATUS"\n')
+    fake.write_text(
+        '#!/bin/sh\n'
+        '[ -z "${COSINE_API_TOKEN+x}${DISCOGS_TOKEN+x}${EXA_API_KEY+x}" ] || exit 1\n'
+        '[ "$1 $2" = "status --json" ] && cat "$TAILSCALE_STATUS"\n'
+    )
+    for key in ("COSINE_API_TOKEN", "DISCOGS_TOKEN", "EXA_API_KEY"):
+        monkeypatch.setenv(key, "fixture-key")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{fake.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("TAILSCALE_STATUS", str(status))
@@ -248,6 +254,7 @@ def test_the_link_names_this_computer_on_its_tailnet_while_tailscale_runs(tmp_pa
     status.write_text(json.dumps({"BackendState": "Running", "Self": {"DNSName": "Studio.tail1234.ts.net."}}))
     assert pairing.addresses("0.0.0.0", 8765) == [
         "http://studio.local:8765", "http://192.168.1.20:8765", "http://studio.tail1234.ts.net:8765"]
+    assert os.environ["DISCOGS_TOKEN"] == "fixture-key"
     # Bound to one address, only that one is offered.
     assert pairing.addresses("192.168.1.20", 8765) == ["http://192.168.1.20:8765"]
 

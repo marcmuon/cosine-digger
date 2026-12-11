@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
-
 from __future__ import annotations
 
-import argparse
 import json
 import re
 from typing import Any
+
+import typer
 
 from cosine_digger.client import CosineClient, CosineClientError
 from cosine_digger.discogs import (
@@ -35,11 +34,7 @@ def _detect_kind(url: str) -> str:
 def _artist_matches(expected: str, actual: str) -> bool:
     e = expected.lower().strip()
     a = actual.lower().strip()
-    return e in a or a in e
-
-
-def _track_title(track: Any) -> str:
-    return getattr(track, "track", None) or getattr(track, "name", "")
+    return bool(e and a) and (e in a or a in e)
 
 
 def _probe_queries(queries: list[tuple[str, str]], limit: int) -> dict[str, Any]:
@@ -55,18 +50,15 @@ def _probe_queries(queries: list[tuple[str, str]], limit: int) -> dict[str, Any]
                 "resolved": False,
                 "match": None,
             }
-            try:
-                results = client.search(query, limit=3)
-            except CosineClientError as exc:
-                item["error"] = str(exc)
-                items.append(item)
-                continue
+            # A failed request tells us nothing about the catalogue. Report
+            # the provider error instead of diagnosing a missing recording.
+            results = client.search(query, limit=3)
 
             candidates = []
             for result in results:
                 candidate = {
                     "artist": result.artist,
-                    "track": _track_title(result),
+                    "track": result.track or result.name,
                     "id": result.id,
                     "artist_match": _artist_matches(expected_artist, result.artist),
                 }
@@ -83,16 +75,17 @@ def _probe_queries(queries: list[tuple[str, str]], limit: int) -> dict[str, Any]
                     matched_ids.add(str(match["id"]))
             items.append(item)
 
-    diagnosis = "healthy"
-    if queries:
-        ratio = resolved_count / min(len(queries), limit)
-        if resolved_count < 3 or ratio < 0.4:
+    diagnosis = "no_queries"
+    if items:
+        diagnosis = "healthy"
+        ratio = resolved_count / len(items)
+        if resolved_count < min(3, len(items)) or ratio < 0.4:
             diagnosis = "thin_or_poorly_indexed"
-        elif matched_ids and len(matched_ids) <= max(1, resolved_count // 3):
+        elif matched_ids and len(matched_ids) <= resolved_count // 3:
             diagnosis = "repeat_heavy"
 
     return {
-        "inspected_count": min(len(queries), limit),
+        "inspected_count": len(items),
         "resolved_count": resolved_count,
         "unique_match_count": len(matched_ids),
         "diagnosis": diagnosis,
@@ -207,31 +200,28 @@ def _release_summary(url: str, limit: int, with_cosine: bool) -> dict[str, Any]:
     return payload
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Inspect a Discogs artist, label, or release and optionally probe cosine resolvability."
-    )
-    parser.add_argument("url", help="Discogs artist, label, release, or master URL")
-    parser.add_argument("--limit", type=int, default=10, help="Maximum releases or tracks to inspect")
-    parser.add_argument(
-        "--with-cosine",
-        action="store_true",
-        help="Also probe cosine.club search resolvability for the inspected releases or tracks",
-    )
-    args = parser.parse_args()
-
+def probe(
+    url: str = typer.Argument(help="Discogs artist, label, release or master URL"),
+    limit: int = typer.Option(10, min=1, help="Maximum number of releases or tracks to inspect"),
+    with_cosine: bool = typer.Option(False, "--with-cosine", help="Look up matches on cosine.club"),
+) -> None:
+    """Inspect a Discogs page and print its details as JSON."""
     try:
-        kind = _detect_kind(args.url)
+        kind = _detect_kind(url)
         if kind == "label":
-            payload = _label_summary(args.url, args.limit, args.with_cosine)
+            payload = _label_summary(url, limit, with_cosine)
         elif kind == "artist":
-            payload = _artist_summary(args.url, args.limit, args.with_cosine)
+            payload = _artist_summary(url, limit, with_cosine)
         else:
-            payload = _release_summary(args.url, args.limit, args.with_cosine)
+            payload = _release_summary(url, limit, with_cosine)
     except (DiscogsError, CosineClientError, ValueError) as exc:
-        raise SystemExit(str(exc))
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps(payload, indent=2))
 
-    print(json.dumps(payload, indent=2))
+
+def main() -> None:
+    typer.run(probe)
 
 
 if __name__ == "__main__":

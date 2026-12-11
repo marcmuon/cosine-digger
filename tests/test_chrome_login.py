@@ -55,7 +55,7 @@ def test_signed_in_profile_gives_ytmusicapi_headers(tmp_path):
     assert lines[1:3] == ["x-goog-authuser: 0", "origin: https://music.youtube.com"]
 
 
-def test_the_headers_make_a_browser_login_ytmusicapi_accepts(tmp_path):
+def test_the_headers_make_a_browser_login_ytmusicapi_accepts(tmp_path, offline_visitor_id):
     # ytmusicapi treats headers as a browser login only with an "authorization: SAPISIDHASH"
     # header; without one every call failed before reaching YouTube (seen on the real login).
     from ytmusicapi import YTMusic

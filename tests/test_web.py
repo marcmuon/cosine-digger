@@ -96,6 +96,19 @@ def track_point(artist="Seed Artist", title="First"):
             "track_key": api._key(artist, title), "name": f"{artist} - {title}", "artist": artist, "title": title}
 
 
+def test_unhandled_request_logs_the_stack_without_request_or_exception_values(web, monkeypatch, caplog):
+    def failed_profile(conn):
+        raise RuntimeError("provider quoted a private-value") from ValueError("private-cause")
+
+    monkeypatch.setattr("cosine_digger.web.app.build_profile", failed_profile)
+    response = web.get("/api/profile?token=private-query")
+    assert response.status_code == 500
+    assert response.json() == {"error": "Request failed"}
+    assert "/api/profile" in caplog.text and "RuntimeError" in caplog.text
+    assert "app.py:" in caplog.text and "in failed_profile" in caplog.text
+    assert "private-" not in caplog.text
+
+
 def test_reads_and_cli_sessions(web, cfg):
     body = web.get("/api/health").json()
     assert {key: body[key] for key in ("ok", "version", "app", "launcher", "jobs")} == {
