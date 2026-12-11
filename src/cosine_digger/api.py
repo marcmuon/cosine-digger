@@ -11,7 +11,6 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, MutableMapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -22,7 +21,7 @@ import httpx
 from . import seeds as _seeds
 from .client import CosineClient
 from .config import scrub  # noqa: F401  (api.scrub is the public name)
-from .fusion import RankedTrack, fuse_similar_tracks
+from .fusion import RankedTrack, fuse_similar_tracks, ordered_map
 from .models import Track
 from .slice_types import MoveEvent, MoveKind, Point, StepIdentity
 
@@ -139,10 +138,7 @@ def resolve_seeds(
         )
         return ResolvedSeed(raw=raw, tracks=tracks, notes=notes)
 
-    if len(raw_seeds) <= 1 or workers <= 1:
-        return [one(s) for s in raw_seeds]
-    with ThreadPoolExecutor(max_workers=min(workers, len(raw_seeds))) as pool:
-        return list(pool.map(one, raw_seeds))
+    return ordered_map(one, raw_seeds, workers=workers)
 
 
 # ---------------------------------------------------------------------------
@@ -628,7 +624,7 @@ def export(picks: list[Pick], name: str, *, sink=None, conn: sqlite3.Connection 
 
     from . import storage
     from .locks import LockTimeout, file_lock
-    from .youtube import YouTubeAuthMissing, YouTubeExportError, YTMusicSink
+    from .youtube import YouTubeAuthMissing, YouTubeExportError, YTMusicSink, check_export_allowed
 
     if not record_served and (drop_served or recheck):
         raise ValueError("drop_served and recheck run under the ledger, which record_served=False leaves alone")
@@ -658,6 +654,7 @@ def export(picks: list[Pick], name: str, *, sink=None, conn: sqlite3.Connection 
         # "check served, then record" atomic across every export.
         guard = file_lock(f"export:{key or name}", home=home) if home else nullcontext()
         with guard:
+            check_export_allowed()
             served_at = None
             if conn is not None and record_served:
                 with file_lock("ledger", home=home) if home else nullcontext():

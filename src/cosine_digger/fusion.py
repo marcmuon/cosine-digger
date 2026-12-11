@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from itertools import zip_longest
 from statistics import mean, pstdev
 from typing import Any, Callable, Iterable, Literal, TYPE_CHECKING, TypeVar
@@ -23,6 +23,18 @@ COSINE_WORKERS = 4
 def ordered_map(fn: Callable[[T], R], items: Iterable[T], workers: int = COSINE_WORKERS) -> list[R]:
     """``[fn(x) for x in items]``, run a few at a time. The first failing
     item (in input order) raises, as it would in the plain loop."""
+    from .schedule import scheduler_stop
+
+    # Python joins executor workers at exit, even those started by a daemon.
+    # Keep scheduled network calls on the scheduler's own daemon thread.
+    stop = scheduler_stop.get()
+    if stop is not None:
+        results = []
+        for item in items:
+            if stop.is_set():
+                raise CancelledError("Scheduler stopped")
+            results.append(fn(item))
+        return results
     items = list(items)
     if len(items) < 2 or workers < 2:
         return [fn(x) for x in items]

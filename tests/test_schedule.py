@@ -3,6 +3,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import plistlib
 import shlex
+import subprocess
+import sys
 import threading
 from zoneinfo import ZoneInfo
 
@@ -155,6 +157,66 @@ def test_loop_recovers_from_tick_failure_and_stops(cfg, monkeypatch, caplog):
         assert conn.execute("SELECT job, status FROM job_runs ORDER BY id").fetchall() == [
             (job, "ok") for job in JOBS
         ]
+
+
+def test_stop_leaves_a_stuck_run_and_does_not_start_weekly(cfg, monkeypatch, caplog):
+    monkeypatch.setattr("cosine_digger.schedule.STOP_TIMEOUT_S", 0.05)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def runner(job, _):
+        calls.append(job)
+        entered.set()
+        release.wait(5)
+        return "finished"
+
+    loop = SchedulerLoop(cfg, runner, cfg.db_path)
+    loop.start()
+    try:
+        assert entered.wait(5)
+        loop.stop()
+        assert loop._thread.is_alive()
+        assert "Continuing shutdown" in caplog.text
+    finally:
+        release.set()
+        loop._thread.join(timeout=5)
+    assert not loop._thread.is_alive()
+    assert calls == ["daily"]
+
+
+def test_process_exits_with_a_blocked_scheduled_lookup(tmp_path):
+    # Python joins executor workers at interpreter exit, even when the scheduler
+    # that started the lookup is a daemon. Checking stop() alone misses that.
+    program = """
+from pathlib import Path
+import sys
+import threading
+from cosine_digger import api, schedule
+from cosine_digger.config import AppConfig
+
+entered = threading.Event()
+class Offline:
+    def search(self, *args, **kwargs):
+        entered.set()
+        threading.Event().wait(30)
+        return []
+
+def run(*args):
+    api.resolve_seeds(["Artist - First", "Artist - Second"], Offline())
+    return "finished"
+
+home = Path(sys.argv[1])
+cfg = AppConfig(home=home, db_path=home / "taste.db")
+schedule.STOP_TIMEOUT_S = 0.05
+loop = schedule.SchedulerLoop(cfg, run, cfg.db_path)
+loop.start()
+assert entered.wait(5), "lookup never started"
+loop.stop()
+"""
+    result = subprocess.run([sys.executable, "-c", program, str(tmp_path)],
+                            timeout=10, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "Continuing shutdown" in result.stderr
 
 
 @pytest.fixture

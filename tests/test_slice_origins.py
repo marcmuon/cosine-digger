@@ -15,12 +15,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from cosine_digger import api, chain, client as cosine_http, discogs, seeds, storage
-from cosine_digger.fusion import COSINE_WORKERS, fuse_move_tracks, fuse_similar_tracks, move_why
+from cosine_digger.fusion import fuse_move_tracks, fuse_similar_tracks, move_why
 from cosine_digger.models import Track
 from cosine_digger.playlists import load_exclusions
 from cosine_digger.profile import build_feed_profile
 from cosine_digger.slice_types import Point
-from tests.test_slice_api import slice_app
+from tests.test_slice_api import slice_app  # noqa: F401
 
 FIND_RELEASE = seeds.discogs_find_release
 

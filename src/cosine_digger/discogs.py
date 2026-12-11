@@ -567,16 +567,16 @@ def _validate_facts_payload(payload: Any) -> None:
     """Reject malformed facts before traversing release or nested track data."""
     if not isinstance(payload, dict):
         raise DiscogsResponseError("Invalid Discogs facts payload")
-    for field in ("name", "artists_sort", "title", "position", "type_", "role", "tracks",
+    for key in ("name", "artists_sort", "title", "position", "type_", "role", "tracks",
                   "type", "uri", "uri150", "thumb"):
-        value = payload.get(field)
+        value = payload.get(key)
         if value is not None and not isinstance(value, str):
             raise DiscogsResponseError("Invalid Discogs facts text field")
     styles = payload.get("styles")
     if styles is not None and (not isinstance(styles, list) or any(not isinstance(style, str) for style in styles)):
         raise DiscogsResponseError("Invalid Discogs styles")
-    for field in ("artists", "labels", "extraartists", "images", "tracklist", "sub_tracks"):
-        items = payload.get(field)
+    for key in ("artists", "labels", "extraartists", "images", "tracklist", "sub_tracks"):
+        items = payload.get(key)
         if items is None:
             continue
         if not isinstance(items, list):

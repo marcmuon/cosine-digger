@@ -13,10 +13,9 @@ import pytest
 from pydantic import ValidationError
 
 from cosine_digger import storage
-from cosine_digger.models import Track
 from cosine_digger.slice_types import (
     Facts, Hub, Point, StepIdentity,
-    StepPick, build_hubs, island_position, pick_layout,
+    build_hubs, island_position, pick_layout,
 )
 from fixtures.pre_relaunch_db import build_pre_relaunch_db
 

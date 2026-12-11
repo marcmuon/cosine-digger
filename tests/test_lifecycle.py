@@ -49,6 +49,22 @@ def user(tmp_path):
     release_ports()
 
 
+def test_browser_receives_the_address_without_provider_keys(tmp_path, monkeypatch):
+    browser = tmp_path / "browser"
+    browser.write_text(
+        '#!/bin/sh\n'
+        '[ -z "${COSINE_API_TOKEN+x}${DISCOGS_TOKEN+x}${EXA_API_KEY+x}" ] || exit 1\n'
+        'printf "%s" "$1" > "$0.url"\n'
+    )
+    browser.chmod(0o755)
+    for key in ("COSINE_API_TOKEN", "DISCOGS_TOKEN", "EXA_API_KEY"):
+        monkeypatch.setenv(key, "fixture-key")
+    monkeypatch.setenv("BROWSER", f'"{browser}" %s')
+    url = "http://127.0.0.1:8765"
+    assert lifecycle.open_browser(url)
+    assert (tmp_path / "browser.url").read_text() == url
+
+
 def url_of(port: int) -> str:
     return f"http://127.0.0.1:{port}"
 

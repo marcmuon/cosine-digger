@@ -5,6 +5,7 @@ listens on every interface and lets a client from another device in only with th
 here. Clients on this computer (the browser at 127.0.0.1) keep the Host and Origin rules they
 have today; the token is what authenticates a phone, since Host/Origin checks never did.
 """
+
 from __future__ import annotations
 
 import functools
@@ -21,6 +22,8 @@ import subprocess
 import sys
 from urllib.parse import urlencode
 
+from .config import helper_env
+
 TOKEN_FILE = "companion_token"
 ENV = "COSINE_DIGGER_COMPANION"
 SCHEME = "cosinedigger"
@@ -36,16 +39,28 @@ LOOPBACK_CLIENTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
 # Chrome: the cookies are read and kept here, and the answer carries only the login's state.
 # Keys, pasted logins (cookies over the network), settings changes, library scans, feeds and
 # other exports stay on the computer.
-REMOTE_ROUTES = tuple((method, re.compile(path)) for method, path in (
-    ("GET", r"/api/health"), ("GET", r"/api/companion"), ("GET", r"/api/settings"),
-    ("GET", r"/api/search"),
-    ("GET", r"/api/digs"), ("POST", r"/api/digs"), ("GET", r"/api/digs/[^/]+"),
-    ("POST", r"/api/digs/[^/]+/export"),
-    ("GET", r"/api/steps/[^/]+"), ("POST", r"/api/steps"),
-    ("PUT", r"/api/judgments/.+"), ("DELETE", r"/api/judgments/.+"), ("POST", r"/api/heard"),
-    ("GET", r"/api/jobs/sl-[^/]+"), ("GET", r"/api/jobs/sl-[^/]+/events"), ("GET", r"/api/jobs/[0-9a-f]{32}"),
-    ("POST", r"/api/youtube/login/chrome"),
-))
+REMOTE_ROUTES = tuple(
+    (method, re.compile(path))
+    for method, path in (
+        ("GET", r"/api/health"),
+        ("GET", r"/api/companion"),
+        ("GET", r"/api/settings"),
+        ("GET", r"/api/search"),
+        ("GET", r"/api/digs"),
+        ("POST", r"/api/digs"),
+        ("GET", r"/api/digs/[^/]+"),
+        ("POST", r"/api/digs/[^/]+/export"),
+        ("GET", r"/api/steps/[^/]+"),
+        ("POST", r"/api/steps"),
+        ("PUT", r"/api/judgments/.+"),
+        ("DELETE", r"/api/judgments/.+"),
+        ("POST", r"/api/heard"),
+        ("GET", r"/api/jobs/sl-[^/]+"),
+        ("GET", r"/api/jobs/sl-[^/]+/events"),
+        ("GET", r"/api/jobs/[0-9a-f]{32}"),
+        ("POST", r"/api/youtube/login/chrome"),
+    )
+)
 
 
 def enabled(environ=None) -> bool:
@@ -146,8 +161,14 @@ def local_hostname() -> str | None:
     """This computer's Bonjour name (``name.local``), which survives a new DHCP address."""
     if sys.platform == "darwin":
         try:
-            name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True,
-                                  timeout=2, check=True).stdout.strip()
+            name = subprocess.run(
+                ["scutil", "--get", "LocalHostName"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=True,
+                env=helper_env(),
+            ).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             name = ""
         if re.fullmatch(r"[A-Za-z0-9-]{1,63}", name):
@@ -187,7 +208,9 @@ def tailnet_name() -> str | None:
     if cli is None:
         return None
     try:
-        result = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=3, check=False)
+        result = subprocess.run(
+            [cli, "status", "--json"], capture_output=True, text=True, timeout=3, check=False, env=helper_env()
+        )
         status = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -227,16 +250,20 @@ def pairing_lines(host: str, port: int, token: str) -> list[str]:
     urls = addresses(host, port)
     if not urls:
         return ["Digger couldn't find a network address for this computer. Connect to Wi-Fi and try again."]
-    lines = ["Pair the Digger app on your iPhone or iPad:",
-             "  Open this link on the phone (AirDrop it, or send it to yourself), or copy it on this",
-             "  computer and press Paste in the app:",
-             f"    {pairing_link(urls, token, display_name())}",
-             "  Or type it in the app:",
-             f"    Address  {urls[0]}"]
+    lines = [
+        "Pair the Digger app on your iPhone or iPad:",
+        "  Open this link on the phone (AirDrop it, or send it to yourself), or copy it on this",
+        "  computer and press Paste in the app:",
+        f"    {pairing_link(urls, token, display_name())}",
+        "  Or type it in the app:",
+        f"    Address  {urls[0]}",
+    ]
     lines += [f"             {url}" for url in urls[1:]]
-    lines += [f"    Token    {token}",
-              "The phone and this computer need to be on the same network, or the same Tailscale tailnet",
-              "(with Tailscale running here, the link includes this computer's tailnet name)."]
+    lines += [
+        f"    Token    {token}",
+        "The phone and this computer need to be on the same network, or the same Tailscale tailnet",
+        "(with Tailscale running here, the link includes this computer's tailnet name).",
+    ]
     return lines
 
 
@@ -245,7 +272,7 @@ def copy_to_clipboard(text: str) -> bool:
     if sys.platform != "darwin":
         return False
     try:
-        subprocess.run(["pbcopy"], input=text, text=True, timeout=5, check=True)
+        subprocess.run(["pbcopy"], input=text, text=True, timeout=5, check=True, env=helper_env())
     except (OSError, subprocess.SubprocessError):
         return False
     return True

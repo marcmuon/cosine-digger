@@ -19,7 +19,7 @@ from cosine_digger.slice_types import Point
 from cosine_digger.web.app import create_app
 from cosine_digger.web.slice_testmode import SliceFixtures
 from tests.test_slice_library import tagged_file, identity as file_identity
-from tests.test_slice_streaming import eventually, make_runtime, read_events
+from tests.test_slice_streaming import eventually, make_runtime, read_events  # noqa: F401
 
 NOW = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
 
@@ -583,7 +583,7 @@ def test_judgment_source_step_and_live_marks(slice_app):
     first = root(world)
     one = finished(world, first)["snapshot"]
     second = root(world)
-    two = finished(world, second)["snapshot"]
+    finished(world, second)
     pick = one["picks"][0]
     change = judgment(world, first["step_id"], pick, "keep")
     assert change["effective"]["step_id"] == first["step_id"] and change["revision"] == 1
