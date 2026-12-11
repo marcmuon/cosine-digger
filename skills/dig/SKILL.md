@@ -1,25 +1,26 @@
 ---
 name: dig
-description: "Turn a few favorite tracks or albums into a private YouTube playlist of unfamiliar music, each pick with a one-line why. Use for music discovery: 'find music like …', 'make a playlist from these albums', /dig."
+description: Find unfamiliar music from favorite tracks, albums or links with Cosine Digger. Recommend tracks, compare seeds or create a requested private YouTube playlist. Use /dig for music discovery.
 ---
 
-# /dig
+# Dig
 
-One call does the whole dig: resolve the seeds, find neighbours on cosine.club, write the private playlist, verify it. Pass the user's seeds through as written; the engine resolves them.
+Use the destination the user asked for. For SoundCloud uploads or DJ sets, hand the leads to `soundcloud-dig` if available. For playlists limited to owned Plex tracks, use `plexamp-mix` if available. Those requests do not imply a YouTube export.
 
-```sh
-cosine-digger quick "Artist - Track" "Artist - Album" "https://www.discogs.com/release/…" --json \
-  [--playlist "NAME"] [--limit 25] [--deep]
-```
+Use the installed `cosine-digger`, or `uv run cosine-digger` in the source checkout. Run from the configured directory when the installation relies on a local `.env`. The CLI loads it itself. `cosine-digger doctor --offline --json` reports configuration and the database path. Keep secrets and login material out of chat and logs.
 
-Inside a source checkout, run it as `uv run cosine-digger`. Seeds: 2-10 of `Artist - Track`, `Artist - Album`, or a Discogs / YouTube / cosine.club URL. The fast path answers in seconds. `--deep` adds one hop through labels and artists (about 90 s); use it when the user asks for deeper, stranger or label-driven digging.
+## Pick the command
 
-Read the JSON: `seeds[]` (`raw`, `ok`, `notes`), `picks[]` (`artist`, `title`, `why`, `youtube_url`), `playlist_url`, `export` (`verified`, `added`, `missing`, `failed`), `export_error`, `error`, `timings`.
+- **Recommendations.** `cosine-digger quick "Artist - Track" "Artist - Album" --limit 25 --no-export --json` uses the local taste database to exclude familiar recordings. It still records a local discovery session. Use this for ideas, a shortlist or links.
+- **Raw matches.** `cosine-digger dig "Artist - Track" "Artist - Track" --scorer consensus --limit 50 --json` can include owned tracks. Use it for comparisons, read-only research and leads for another service. It does not create a playlist.
+- **Requested private YouTube playlist.** `cosine-digger quick "Artist - Track" "Artist - Album" --playlist "New playlist name" --limit 25 --json` writes to the configured YouTube or YouTube Music account. A reused name can replace a playlist. Use a fresh title for a new list. Only target an existing list when the user asked to replace it. A second quick run can return different picks. For an approved exact shortlist, preserve its IDs and order instead of regenerating it.
 
-Reply with:
-1. The playlist link first, and whether `export.verified` is true.
-2. The picks as a numbered list: `Artist - Title: why`.
-3. Any seed with `ok: false`, its note, and the spelling or URL that would fix it.
-4. On `export_error` about the login: tell the user to run `cosine-digger youtube login` once and paste their browser request headers from youtube.com (or `--from-chrome` on macOS). The picks still stand, so list them anyway.
+Use the supplied titles, mix versions and URLs. A single seed works. `--scorer consensus` rewards agreement, `adventurous` favors a strong match to one seed, and the default `rrf` combines rankings. `quick --deep` explores labels and artists. `dig --deep` increases the number of neighbors per seed.
 
-The dig is done when the user has the playlist URL (or the exact export error) and every pick's why.
+## Check what matched
+
+For `quick`, compare each `seeds[].tracks[].label` with the user's recording, even when `ok` is true. Read `notes` for misses or service errors. In `picks`, use `matched_seeds`, `via` and `why` to explain the connection. For raw `dig`, inspect `resolved_seeds`, `skipped_seeds` and each result's `seed_scores`. Claim a match to both tracks only if both intended IDs contributed. Try `cosine-digger search "Artist Title" --json` for spelling or version misses. Label substitutions explicitly.
+
+Return direct listening links and one concrete reason per pick. State material gaps in seed coverage. The ranking compares music. It cannot certify genre exclusions, tempo or beatlessness.
+
+For an export, read the JSON even on a nonzero exit. Report the playlist link, `export.verified` and how many requested IDs landed. Verification can pass with missing tracks. Check `missing`, `failed`, `omitted`, `skipped`, `substituted` and `inserted` before claiming completeness. If the result is ambiguous, inspect the existing playlist before another write. On failure keep the usable picks and explain the error. For login problems direct the user to complete `cosine-digger youtube login` locally. Never request browser headers or cookies in chat.
