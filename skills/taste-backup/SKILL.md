@@ -1,67 +1,33 @@
 ---
-name: "taste-backup"
-description: "Backup or restore the local taste DB (SQLite + manifest) to ~/.cosine-taste/. Use when you want to snapshot your taste DB before experimenting, or restore a previous version. Run with 'backup' to save or 'restore' to recover."
-allowed-tools: "Bash, Read, Glob"
+name: taste-backup
+description: Back up, list or restore local Cosine Digger taste database snapshots and an optional scan manifest. Use when the user requests a snapshot or recovery of Digger history or library data.
+allowed-tools: Bash Read Glob
 metadata:
-  short-description: "Backup/restore taste DB snapshots"
+  short-description: Back up and restore local taste snapshots
 ---
 
-# taste-backup — Snapshot and Restore Your Taste DB
+# Taste backup
 
-## What this does
+Resolve the live database in the same installation and directory the user runs. From a source checkout prefix the command with `uv run`.
 
-Manages local snapshots of your taste DB and manifest in `~/.cosine-taste/` (a local git repo, never pushed). Your taste DB contains personal library data and Discogs enrichment cache — this skill lets you version it independently from the cosine-digger repo.
-
-## Usage
-
-**Backup** (default): Copy current DB + manifest to `~/.cosine-taste/` and commit.
-```
-/taste-backup
-/taste-backup backup
-/taste-backup backup "before adding new folders"
+```sh
+cosine-digger doctor --offline --json
 ```
 
-**Restore**: Copy the latest (or a specific) snapshot back to the repo.
-```
-/taste-backup restore
-/taste-backup restore <commit-hash>
-```
+Read `config.db_path` and `checks.db`, even if a different check exits nonzero. A full scan can leave `manifest.jsonl` beside that database. Incremental scans may have no manifest. The database is authoritative. Keep credentials and settings out of snapshots.
 
-**List**: Show available snapshots.
-```
-/taste-backup list
-```
+Use a private, local Git directory such as `~/.cosine-digger-backups`. Reuse an existing user-specified backup repository when it is separate from the live database. Older snapshots may be in `~/.cosine-taste`. **Creating `~/.cosine-taste/taste.db` can redirect Digger to that file.** Never use a live database as a Git working copy. Keep backups out of source control for the application and never push them.
 
-## Workflow
+## Backup
 
-### Backup
+1. Check that the source exists. Resolve paths to rule out aliases. Create a separate backup directory with private permissions if needed. Initialize Git there only for a requested backup. If an existing snapshot repository has unrelated edits, preserve them.
+2. Use Python's SQLite backup API from a read-only connection to a fresh temporary file. A plain file copy can omit committed changes that are still in the write-ahead log. Check that `PRAGMA quick_check` returns only `ok` before replacing the snapshot's `taste.db`.
+3. Include `manifest.jsonl` only if present for this source. Avoid carrying a prior manifest into a revision with none. Stage only the snapshot files and commit just those paths with the requested message or a dated description. Report the local path, revision and sizes. If nothing changed, report the existing revision.
 
-1. Ensure `~/.cosine-taste/` exists and is a git repo (create if not).
-2. Copy `sample_taste.db` and `sample_manifest.jsonl` from the repo root to `~/.cosine-taste/`.
-3. Stage and commit with a timestamped message (or the user's message if provided).
-4. Report the commit hash and file sizes.
+## List or restore
 
-### Restore
+List revisions with `git log --oneline -- taste.db manifest.jsonl` in the backup repository. A list request never creates a snapshot or restores files.
 
-1. If no commit hash given, use the latest commit in `~/.cosine-taste/`.
-2. If a commit hash is given, checkout those files at that revision.
-3. Copy `taste.db` and `manifest.jsonl` from `~/.cosine-taste/` back to the repo root as `sample_taste.db` and `sample_manifest.jsonl`.
-4. Report what was restored.
+For a requested restore, resolve the selected revision to a commit first. Use `git show <commit>:taste.db` with binary output into a fresh temporary file and check SQLite integrity there. Extract the optional manifest from the same revision. Avoid checking out old files over the working tree.
 
-### List
-
-1. Run `git log --oneline` in `~/.cosine-taste/` to show available snapshots.
-
-## File mapping
-
-| Repo file | Backup file |
-|-----------|-------------|
-| `sample_taste.db` | `~/.cosine-taste/taste.db` |
-| `sample_manifest.jsonl` | `~/.cosine-taste/manifest.jsonl` |
-
-## Safety
-
-- Never pushes to any remote
-- Never modifies the cosine-digger repo's git history
-- The backup repo is local-only at `~/.cosine-taste/`
-- If the backup repo doesn't exist, the skill creates and initializes it
+Before replacing a live database, confirm the intended destination and that Digger and other writers are stopped. Preserve a verified snapshot of current data separately. If a writer is active or recovery files are outstanding, keep the validated restore staged and explain the blocker. Never discard SQLite sidecars. Use SQLite backup into the intended destination, verify the restored database, and report the revision and absolute path. Restore a matching manifest only when available and requested. Leave unrelated files alone.
