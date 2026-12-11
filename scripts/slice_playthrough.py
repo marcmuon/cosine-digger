@@ -1732,14 +1732,16 @@ def map_group(page,server,directory,report):
         selected=page.evaluate("selectors.selectedPoint(store.getState())")
         check(report,group,"hub selection through store "+hub["kind"],[hub["kind"],hub["hub_key"],None],
               [selected["kind"],selected["point_id"],selected["source_rank"]])
-    # Origin uses its store identity, allowing FX9's canonical origin token.
-    box=canvas.bounding_box()
-    import math
-    angle=math.pi/len(original["snapshot"]["step"]["origins"])
-    canvas.click(position={"x":box["width"]/2+18*math.sin(angle),"y":box["height"]/2-18*math.cos(angle)})
-    selected=page.evaluate("selectors.selectedPoint(store.getState())")
-    check(report,group,"origin provenance survives URL-token amendment",["track",original["snapshot"]["step"]["origins"][0]["point_id"],None],
-          [selected["kind"],selected["point_id"],selected["source_rank"]])
+    # All fixture picks share the first seed's sector and can land on its
+    # pixel. The second of three stars sits directly below the map centre.
+    box = canvas.bounding_box()
+    origin = original["snapshot"]["step"]["origins"][1]["point_id"]
+    canvas.click(position={"x": box["width"] / 2, "y": box["height"] / 2 + 18})
+    selected = page.evaluate("selectors.selectedPoint(store.getState())")
+    token = page.evaluate("new URLSearchParams(location.hash.split('?')[1]).get('sel')")
+    check(report, group, "origin provenance survives URL-token amendment",
+          ["track", origin, None, "origin:" + origin],
+          [selected["kind"], selected["point_id"], selected["source_rank"], token])
     check(report,group,"content clicks and doubleclick never create moves",count,record_db(report,group,server.db,"SELECT COUNT(*) FROM steps")[0][0])
     page.mouse.move(0,0)
     select_pick(page,source[8])
