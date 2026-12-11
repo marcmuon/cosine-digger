@@ -1,4 +1,5 @@
 """Local JSON API, the dig workspace, and replayable legacy job streams."""
+
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +16,7 @@ import re
 import sqlite3
 import threading
 import time
+import traceback
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -36,6 +38,8 @@ from ..profile import build_profile
 from ..runtime import INSTANCE, STOP_PATH, TOKEN_HEADER, Identity, installed_version
 from . import connections, slice_testmode
 from .slice_routes import EmptyBody, install_slice
+
+logger = logging.getLogger(__name__)
 
 
 class Body(BaseModel):
@@ -81,6 +85,7 @@ VALIDITY = frozenset({"connected", "rejected", "malformed"})  # check results th
 class Job:
     id: str
     kind: str
+    dig_id: str | None = None
     state: str = "running"
     result: dict | None = None
     error: str | None = None
@@ -98,8 +103,14 @@ class Job:
 
     def snapshot(self):
         with self.condition:
-            return {"id": self.id, "kind": self.kind, "state": self.state,
-                    "result": self.result, "error": self.error, "events": len(self.events)}
+            return {
+                "id": self.id,
+                "kind": self.kind,
+                "state": self.state,
+                "result": self.result,
+                "error": self.error,
+                "events": len(self.events),
+            }
 
     def stream(self):
         index = 0
@@ -143,9 +154,18 @@ def _fixture_providers(cfg, *, scheduler):
     return fixtures
 
 
-def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=None,
-               discogs_client_factory=None, identity=None, announce=None, chrome=None,
-               companion=None) -> FastAPI:
+def create_app(
+    cfg=None,
+    *,
+    scheduler=False,
+    client_factory=None,
+    sink_factory=None,
+    discogs_client_factory=None,
+    identity=None,
+    announce=None,
+    chrome=None,
+    companion=None,
+) -> FastAPI:
     """Factories accept no arguments (client) and a connection (sink).
 
     ``announce`` = (host, port, on_ready): once serving, write the runtime
@@ -159,8 +179,13 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
         from .. import chrome_login as chrome
     if identity is None:
         instance = os.environ.get("COSINE_DIGGER_INSTANCE", "")  # serve --reload's worker
-        identity = Identity(home=cfg.home, db_path=cfg.db_path, launcher="serve",
-                            instance=instance if INSTANCE.fullmatch(instance) else None, version=_version())
+        identity = Identity(
+            home=cfg.home,
+            db_path=cfg.db_path,
+            launcher="serve",
+            instance=instance if INSTANCE.fullmatch(instance) else None,
+            version=_version(),
+        )
     announced = threading.Event()
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(item, _AccessLogFilter) for item in access_logger.filters):
@@ -172,8 +197,6 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
     accepting.set()
     settings_lock = threading.Lock()
     chrome_lock = threading.Lock()  # one Log in from Chrome at a time
-    dig_sends: dict[str, str] = {}  # dig id -> the job of its latest send to YouTube Music
-    dig_sends_lock = threading.Lock()  # one send per dig at a time
     loop = None
     fixtures = None
     secrets = {getattr(cfg, key) for key in SECRET_FIELDS if getattr(cfg, key)}
@@ -201,15 +224,20 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                 loop.start()
             if announce is not None:
                 host, port, on_ready = announce
-                threading.Thread(target=identity.announce, args=(host, port, announced), kwargs={"on_ready": on_ready},
-                                 name="digger-announce", daemon=True).start()
+                threading.Thread(
+                    target=identity.announce,
+                    args=(host, port, announced),
+                    kwargs={"on_ready": on_ready},
+                    name="digger-announce",
+                    daemon=True,
+                ).start()
             yield
         finally:
             announced.set()
             identity.stopping()
             try:
                 if loop is not None:
-                    loop.stop()
+                    await asyncio.to_thread(loop.stop)
                 # Every running job finishes first: an export stopped between
                 # removing and adding tracks would leave a half-replaced playlist.
                 with jobs_lock:
@@ -250,10 +278,14 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
             # Slice metadata and catalog parameters are recording identities.
             # Credential-shaped text is meaningful there; only free-text
             # errors/progress use heuristics, in addition to known-key removal.
-            return {(redact(k, identity_safe=True) if identity_safe else k):
-                    redact(v, identity_safe=identity_safe and not (
-                        k in {"message", "error"} or (k in {"note", "progress"} and isinstance(v, str))))
-                    for k, v in value.items()}
+            return {
+                (redact(k, identity_safe=True) if identity_safe else k): redact(
+                    v,
+                    identity_safe=identity_safe
+                    and not (k in {"message", "error"} or (k in {"note", "progress"} and isinstance(v, str))),
+                )
+                for k, v in value.items()
+            }
         if isinstance(value, list):
             return [redact(v, identity_safe=identity_safe) for v in value]
         return value
@@ -278,29 +310,52 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
             local = pairing.is_loopback(request.client.host if request.client else "")
             paired = companion.accepts(credential)
             if not paired and (credential is not None or not local):
-                return JSONResponse({"error": "This device isn't paired with Digger. On the computer running "
-                                              "Digger, run cosine-digger companion and pair again."},
-                                    status_code=401, headers={"WWW-Authenticate": "Bearer"})
+                return JSONResponse(
+                    {
+                        "error": "This device isn't paired with Digger. On the computer running "
+                        "Digger, run cosine-digger companion and pair again."
+                    },
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
             if paired and not local and not companion.allows(request.method, request.url.path):
                 return JSONResponse({"error": "Open Digger on your computer for this."}, status_code=403)
         allowed = {"localhost", "127.0.0.1", "::1"}
         if cfg.host != "0.0.0.0":
             allowed.add(cfg.host.strip("[]").lower())
-        allowed.update(filter(None, (hostname(h.strip()) for h in
-                                     os.environ.get("COSINE_DIGGER_ALLOWED_HOSTS", "").split(",") if h.strip())))
+        allowed.update(
+            filter(
+                None,
+                (
+                    hostname(h.strip())
+                    for h in os.environ.get("COSINE_DIGGER_ALLOWED_HOSTS", "").split(",")
+                    if h.strip()
+                ),
+            )
+        )
         # The Host check stops DNS rebinding from a browser; a request carrying the pairing token
         # can't come from a rebound page, and a phone reaches Digger by its LAN name or address.
         if not paired and hostname(request.headers.get("host", "")) not in allowed:
             return JSONResponse({"error": "Host is not allowed"}, status_code=403)
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
-            if origin is not None and (not origin.startswith(("http://", "https://")) or hostname(origin) not in allowed):
+            if origin is not None and (
+                not origin.startswith(("http://", "https://")) or hostname(origin) not in allowed
+            ):
                 return JSONResponse({"error": "Origin is not allowed"}, status_code=403)
             if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
                 return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
         try:
             response = await call_next(request)
-        except Exception:
+        except Exception as exc:
+            # Provider errors can quote keys, cookies or raw request data. Only
+            # log the route template and stack locations, never values or source.
+            route = getattr(request.scope.get("route"), "path", "<unknown>")
+            frames = (
+                f"{Path(frame.f_code.co_filename).name}:{line} in {frame.f_code.co_name}"
+                for frame, line in traceback.walk_tb(exc.__traceback__)
+            )
+            logger.error("Request failed on %s (%s)\n%s", route, type(exc).__name__, "\n".join(frames))
             return JSONResponse({"error": "Request failed"}, status_code=500)
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             # Always revalidate (a cheap 304): after an update the browser must not keep old code.
@@ -341,27 +396,21 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
             return youtube.YTMusic(str(config.ytmusic_auth_path))
 
         try:
-            return youtube.YTMusicSink(ytm_factory=authenticated, id_store=api.DbIdStore(conn),
-                                       target=config.youtube_target)
+            return youtube.YTMusicSink(
+                ytm_factory=authenticated, id_store=api.DbIdStore(conn), target=config.youtube_target
+            )
         except youtube.YouTubeAuthMissing:
             raise
         except Exception as exc:  # a bad login can quote its cookies: our words only
             raise youtube.YouTubeExportError(api._export_error(exc, target=config.youtube_target)) from None
 
-    def start_job(kind, action):
-        job = Job(uuid4().hex, kind)
-        with jobs_lock:
-            if not accepting.is_set():
-                raise HTTPException(503, "The app is shutting down")
-            jobs[job.id] = job
-            # Keep the latest 50; only finished jobs are ever dropped.
-            finished = [key for key, old in jobs.items() if old.state != "running"]
-            for key in finished[:max(0, len(jobs) - 50)]:
-                del jobs[key]
+    def start_job(kind, action, *, dig_id=None):
+        job = Job(uuid4().hex, kind, dig_id=dig_id)
 
         def work():
             def emit(name, data):
                 job.emit(name, redact(data))
+
             emit("progress", {"message": f"Starting {kind}"})
             try:
                 with closing(api.open_db(cfg.db_path)) as conn:
@@ -394,10 +443,24 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
         thread = threading.Thread(target=tracked, name=f"digger-{job.id}")
         with jobs_lock:
             if not accepting.is_set():
-                del jobs[job.id]
                 raise HTTPException(503, "The app is shutting down")
+            if dig_id is not None:
+                for previous in jobs.values():
+                    if previous.dig_id == dig_id and previous.state == "running":
+                        return {"job_id": previous.id}
             workers.add(thread)
-            thread.start()
+            try:
+                thread.start()
+            except BaseException:
+                workers.discard(thread)
+                raise
+            jobs[job.id] = job
+            # Keep the latest 50. Never evict a running job or the new job.
+            for key, old in list(jobs.items()):
+                if len(jobs) <= 50:
+                    break
+                if old.state != "running" and old is not job:
+                    del jobs[key]
         return {"job_id": job.id}
 
     def get_job(job_id):
@@ -425,13 +488,17 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                 changed()
             return revision[0]
 
-    runtime = install_slice(app, get_config=lambda: cfg, key_result=key_result,
-                            # Built from the settings the caller read its key from, so a verdict is about the key sent.
-                            client_factory=lambda config: client_factory() if client_factory else api.make_client(config),
-                            redact=lambda value: redact(value, identity_safe=True),
-                            discogs_client_factory=lambda **kwargs: (
-                                discogs_client_factory(**kwargs) if discogs_client_factory else
-                                chain.make_rate_limited_client(**kwargs)))
+    runtime = install_slice(
+        app,
+        get_config=lambda: cfg,
+        key_result=key_result,
+        # Built from the settings the caller read its key from, so a verdict is about the key sent.
+        client_factory=lambda config: client_factory() if client_factory else api.make_client(config),
+        redact=lambda value: redact(value, identity_safe=True),
+        discogs_client_factory=lambda **kwargs: (
+            discogs_client_factory(**kwargs) if discogs_client_factory else chain.make_rate_limited_client(**kwargs)
+        ),
+    )
     app.state.slice_runtime = runtime
 
     def running_jobs():
@@ -488,21 +555,34 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
         """Settings as the page reads them, from one snapshot of the settings, the key verdicts and
         the revision (taken under settings_lock), so a key is never described with another key's verdict."""
         result = {"revision": taken}
-        result |= {k: getattr(config, k) for k in (
-            "daily_time", "weekly_day", "weekly_time", "daily_size", "weekly_size")}
+        result |= {
+            k: getattr(config, k) for k in ("daily_time", "weekly_day", "weekly_time", "daily_size", "weekly_size")
+        }
         result["music_dir"] = str(config.music_dir) if config.music_dir else None
-        result.update({key: {"set": bool(getattr(config, key)),
-                             "hint": "…" + getattr(config, key)[-4:] if getattr(config, key) else "",
-                             "source": config.sources.get(key, "default"), "env": ENV_VARS[key],
-                             # malformed: set, but with a space or line break, so never sent (P9, P15)
-                             "malformed": bool(getattr(config, key)) and connections.check(key, getattr(config, key),
-                                                                                            offline=True).state == "malformed",
-                             "checked": verdicts.get(key)}
-                       for key in SECRET_FIELDS})
+        result.update(
+            {
+                key: {
+                    "set": bool(getattr(config, key)),
+                    "hint": "…" + getattr(config, key)[-4:] if getattr(config, key) else "",
+                    "source": config.sources.get(key, "default"),
+                    "env": ENV_VARS[key],
+                    # malformed: set, but with a space or line break, so never sent (P9, P15)
+                    "malformed": bool(getattr(config, key))
+                    and connections.check(key, getattr(config, key), offline=True).state == "malformed",
+                    "checked": verdicts.get(key),
+                }
+                for key in SECRET_FIELDS
+            }
+        )
         # saved: the file holds a login (an empty {} doesn't); checked: the last check, until the next login.
         saved = youtube.has_login(config.ytmusic_auth_path)
-        result["youtube"] = {"logged_in": saved, "saved": saved, "checked": verdicts.get("youtube_login") if saved else None,
-                             "chrome": chrome.available(), "target": config.youtube_target}
+        result["youtube"] = {
+            "logged_in": saved,
+            "saved": saved,
+            "checked": verdicts.get("youtube_login") if saved else None,
+            "chrome": chrome.available(),
+            "target": config.youtube_target,
+        }
         # Setup › About names the same folders `cosine-digger status` prints.
         result["data"] = {"home": str(config.home), "db": str(Path(config.db_path).expanduser().resolve())}
         result["has_digs"] = _has_digs()
@@ -524,7 +604,7 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
 
     @app.put("/api/settings")
     def settings_write(updates: dict):
-        valid =SECRET_FIELDS | {"music_dir", "daily_time", "weekly_day", "weekly_time", "daily_size", "weekly_size"}
+        valid = SECRET_FIELDS | {"music_dir", "daily_time", "weekly_day", "weekly_time", "daily_size", "weekly_size"}
         if updates.keys() - valid:
             raise HTTPException(400, "Unknown settings keys")
         for key, value in updates.items():
@@ -538,7 +618,9 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                 if value.strip():
                     # A5/A7: a key is saved only after its provider accepts it, never over an environment key.
                     raise HTTPException(400, f"Keys are checked before they're saved: POST /api/connections/{key}")
-            if key in {"daily_time", "weekly_time"} and (not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value)):
+            if key in {"daily_time", "weekly_time"} and (
+                not isinstance(value, str) or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value)
+            ):
                 raise HTTPException(400, "Times must use HH:MM")
             if key == "weekly_day" and value not in ("mon", "tue", "wed", "thu", "fri", "sat", "sun"):
                 raise HTTPException(400, "Invalid weekday")
@@ -588,10 +670,13 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                 # Another key was saved while this one was checked: never save over it, and a check of
                 # the key that was in use says nothing about the key in use now.
                 if typed and result.state == "connected":
-                    result, reason = connections.Check("save_failed"), "another key was saved while this one was checked"
+                    result, reason = (
+                        connections.Check("save_failed"),
+                        "another key was saved while this one was checked",
+                    )
                 elif not typed:
                     result = connections.Check("superseded")
-            elif typed and result.state == "connected":
+            elif typed and body.key is not None and result.state == "connected":
                 try:
                     _apply({name: body.key.strip()})
                 except OSError as exc:
@@ -604,8 +689,13 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                 checked[name] = result.state
                 changed()
             config, verdicts, taken = cfg, dict(checked), revision[0]
-        return {"name": name, "state": result.state, "retry_after_s": result.retry_after_s, "reason": reason,
-                "settings": _settings_view(config, verdicts, taken)}
+        return {
+            "name": name,
+            "state": result.state,
+            "retry_after_s": result.retry_after_s,
+            "reason": reason,
+            "settings": _settings_view(config, verdicts, taken),
+        }
 
     @app.get("/api/playlists")
     def playlists_read():
@@ -614,24 +704,34 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
             result = {}
             account = youtube.login_account(config.ytmusic_auth_path)
             for kind, name in playlists.DEFAULT_NAMES.items():
-                row = conn.execute("SELECT status, finished_at, detail FROM job_runs WHERE job = ? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+                row = conn.execute(
+                    "SELECT status, finished_at, detail FROM job_runs WHERE job = ? ORDER BY id DESC LIMIT 1", (kind,)
+                ).fetchone()
                 last = dict(zip(("status", "finished_at", "detail"), row)) if row else None
                 playlist_id = api.DbIdStore(conn).get(name)
                 # Under start nothing inside Digger runs the feeds on a clock, so
                 # there is no next run to show (P14); schedule install runs outside.
                 scheduled = loop is not None
-                result[kind] = {"name": name,
-                                "playlist_url": youtube.playlist_url(playlist_id, target=config.youtube_target, account=account) if playlist_id else None,
-                                "last_run": redact(last), "scheduled": scheduled,
-                                "next_run": schedule.next_run(kind, config, datetime.now().astimezone()).isoformat()
-                                if scheduled else None}
+                result[kind] = {
+                    "name": name,
+                    "playlist_url": youtube.playlist_url(playlist_id, target=config.youtube_target, account=account)
+                    if playlist_id
+                    else None,
+                    "last_run": redact(last),
+                    "scheduled": scheduled,
+                    "next_run": schedule.next_run(kind, config, datetime.now().astimezone()).isoformat()
+                    if scheduled
+                    else None,
+                }
             return result
 
     @app.get("/api/sessions")
     def sessions_read(limit: int = Query(20, ge=1, le=100)):
         with closing(api.open_db(cfg.db_path)) as conn:
-            return [{**{k: row[k] for k in ("id", "name", "seeds", "created_at")},
-                     "result_count": row["total_results"]} for row in session.list_sessions(conn)[:limit]]
+            return [
+                {**{k: row[k] for k in ("id", "name", "seeds", "created_at")}, "result_count": row["total_results"]}
+                for row in session.list_sessions(conn)[:limit]
+            ]
 
     @app.get("/api/jobs/{job_id}")
     def job_read(job_id: str):
@@ -645,14 +745,19 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
             if not after.isascii() or not after.isdecimal() or len(after) > 20:
                 raise HTTPException(400, "Invalid event cursor")
             return runtime.job_events(job_id, after=int(after), last_event_id=request.headers.get("last-event-id"))
-        return StreamingResponse(get_job(job_id).stream(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        return StreamingResponse(
+            get_job(job_id).stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/feedback")
     def feedback(body: Feedback):
         with closing(api.open_db(cfg.db_path)) as conn:
-            row = conn.execute("SELECT id FROM session_results WHERE session_id = ? AND track_id = ? ORDER BY id DESC LIMIT 1",
-                               (body.session_id, body.track_id)).fetchone()
+            row = conn.execute(
+                "SELECT id FROM session_results WHERE session_id = ? AND track_id = ? ORDER BY id DESC LIMIT 1",
+                (body.session_id, body.track_id),
+            ).fetchone()
             if row is None:
                 raise HTTPException(404, "Result not found")
             record_event(conn, row[0], body.event)
@@ -666,16 +771,29 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
 
         def action(conn, emit):
             config = current_config()
-            rows = conn.execute("SELECT track_id, artist, track_name, video_id, score, via, hop FROM session_results WHERE session_id = ? ORDER BY hop, score DESC",
-                                (body.session_id,)).fetchall()
-            picks = [api.Pick(Track(id=r[0], name=r[2], artist=r[1] or "", track=r[2], video_id=r[3]),
-                              r[4] or 0, "From your dig", via=r[5] or "", hop=r[6]) for r in rows]
+            rows = conn.execute(
+                "SELECT track_id, artist, track_name, video_id, score, via, hop FROM session_results WHERE session_id = ? ORDER BY hop, score DESC",
+                (body.session_id,),
+            ).fetchall()
+            picks = [
+                api.Pick(
+                    Track(id=r[0], name=r[2], artist=r[1] or "", track=r[2], video_id=r[3]),
+                    r[4] or 0,
+                    "From your dig",
+                    via=r[5] or "",
+                    hop=r[6],
+                )
+                for r in rows
+            ]
             report = api.export(picks, body.name, sink=sink(conn), conn=conn, target=config.youtube_target)
             account = youtube.login_account(config.ytmusic_auth_path)
             url = youtube.account_link(report.playlist_url, account)
-            return {"session_id": body.session_id,
-                    "playlist_url": url,
-                    "export": {**report.to_dict(), "playlist_url": url}}
+            return {
+                "session_id": body.session_id,
+                "playlist_url": url,
+                "export": {**report.to_dict(), "playlist_url": url},
+            }
+
         return start_job("playlist", action)
 
     @app.post("/api/digs/{dig_id}/export")
@@ -683,44 +801,47 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
         with closing(api.open_db(cfg.db_path)) as conn:
             if conn.execute("SELECT 1 FROM digs WHERE id = ?", (dig_id,)).fetchone() is None:
                 raise HTTPException(404, "Dig not found")
-        with dig_sends_lock:
-            with jobs_lock:
-                going = jobs.get(dig_sends.get(dig_id, ""))
-            if going is not None and going.state == "running":
-                return {"job_id": going.id}  # a second press, tab or reload follows the send already going
 
-            def action(conn, emit):
-                with settings_lock:
-                    config, login = cfg, logins["saved"]
-                try:
-                    result = api.export_dig(conn, dig_id, sink=sink(conn), target=config.youtube_target)
-                except youtube.YouTubeExportError as exc:
-                    if youtube.is_signed_out_message(str(exc)):
-                        # YouTube refused the saved login: the settings say so, as a check of it
-                        # would (unless a login was saved meanwhile), so every client offers to
-                        # log in again rather than to send again.
-                        with settings_lock:
-                            if logins["saved"] == login:
-                                checked["youtube_login"] = "rejected"
-                                changed()
-                    raise
-                account = youtube.login_account(config.ytmusic_auth_path)
-                return {**result, "playlist_url": youtube.account_link(result["playlist_url"], account)}
-            started = start_job("playlist", action)
-            dig_sends[dig_id] = started["job_id"]
-            return started
+        def action(conn, emit):
+            with settings_lock:
+                config, login = cfg, logins["saved"]
+            try:
+                result = api.export_dig(conn, dig_id, sink=sink(conn), target=config.youtube_target)
+            except youtube.YouTubeExportError as exc:
+                if youtube.is_signed_out_message(str(exc)):
+                    # YouTube refused the saved login: the settings say so, as a check of it
+                    # would (unless a login was saved meanwhile), so every client offers to
+                    # log in again rather than to send again.
+                    with settings_lock:
+                        if logins["saved"] == login:
+                            checked["youtube_login"] = "rejected"
+                            changed()
+                raise
+            account = youtube.login_account(config.ytmusic_auth_path)
+            return {**result, "playlist_url": youtube.account_link(result["playlist_url"], account)}
+
+        return start_job("playlist", action, dig_id=dig_id)
 
     @app.post("/api/playlists/{kind}/run")
     def playlist_run(kind: Literal["daily", "weekly"], body: PlaylistRun):
         def action(conn, emit):
             config = current_config()
-            with client() as cosine, (fixtures.discogs_client(budget=60)[0]
-                                     if fixtures is not None else nullcontext()) as dg:
-                result = playlists.run_playlist(kind, cfg=replace(config, exa_api_key=None) if fixtures else config,
-                                                conn=conn, client=cosine, discogs_client=dg,
-                                                sink=None if body.dry_run else sink(conn),
-                                                name=body.name, dry_run=body.dry_run, log_run=True,
-                                                notify=lambda message: emit("progress", {"message": api.plain(message)}))
+            with (
+                client() as cosine,
+                fixtures.discogs_client(budget=60)[0] if fixtures is not None else nullcontext() as dg,
+            ):
+                result = playlists.run_playlist(
+                    kind,
+                    cfg=replace(config, exa_api_key=None) if fixtures else config,
+                    conn=conn,
+                    client=cosine,
+                    discogs_client=dg,
+                    sink=None if body.dry_run else sink(conn),
+                    name=body.name,
+                    dry_run=body.dry_run,
+                    log_run=True,
+                    notify=lambda message: emit("progress", {"message": api.plain(message)}),
+                )
                 if result.get("playlist_url"):
                     account = youtube.login_account(config.ytmusic_auth_path)
                     url = youtube.account_link(result["playlist_url"], account)
@@ -728,6 +849,7 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                     if isinstance(result.get("export"), dict) and result["export"].get("playlist_url"):
                         result["export"] = {**result["export"], "playlist_url": url}
                 return result
+
         return start_job("playlist", action)
 
     @app.post("/api/youtube/login")
@@ -773,8 +895,12 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
                 checked["youtube_login"] = state
                 changed()
             config, verdicts, taken = cfg, dict(checked), revision[0]
-        return {"ok": True, "logged_in": youtube.has_login(config.ytmusic_auth_path), "state": state,
-                "settings": _settings_view(config, verdicts, taken)}
+        return {
+            "ok": True,
+            "logged_in": youtube.has_login(config.ytmusic_auth_path),
+            "state": state,
+            "settings": _settings_view(config, verdicts, taken),
+        }
 
     @app.post("/api/library/scan")
     def scan(body: Scan):
@@ -784,9 +910,15 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
 
         def action(conn, emit):
             from ..taste import incremental_scan
-            added, total = incremental_scan(path, cfg.db_path, read_tags=True,
-                                            on_progress=lambda count: emit("progress", {"message": f"Scanned {count} new files"}))
+
+            added, total = incremental_scan(
+                path,
+                cfg.db_path,
+                read_tags=True,
+                on_progress=lambda count: emit("progress", {"message": f"Scanned {count} new files"}),
+            )
             return {"added": added, "total": total}
+
         return start_job("scan", action)
 
     static = Path(__file__).parent / "static"
@@ -797,7 +929,11 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
         path, stat = static / name, (static / name).stat()
         known = versions.get(name)
         if known is None or known[:2] != (stat.st_mtime_ns, stat.st_size):
-            known = versions[name] = (stat.st_mtime_ns, stat.st_size, hashlib.sha256(path.read_bytes()).hexdigest()[:12])
+            known = versions[name] = (
+                stat.st_mtime_ns,
+                stat.st_size,
+                hashlib.sha256(path.read_bytes()).hexdigest()[:12],
+            )
         return f"/static/{name}?v={known[2]}"
 
     @app.get("/", response_class=HTMLResponse)
@@ -817,7 +953,9 @@ def create_app(cfg=None, *, scheduler=False, client_factory=None, sink_factory=N
     if static.is_dir():
         app.mount("/static", StaticFiles(directory=static), name="static")
     else:
+
         @app.get("/static/{path:path}")
         def missing_static(path: str):
             raise HTTPException(404, "Static file not found")
+
     return app

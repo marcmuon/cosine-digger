@@ -5,7 +5,6 @@ from cosine_digger.fusion import (
     SCORERS,
     fuse_similar_tracks,
     score_adventurous_batch,
-    score_consensus_batch,
     )
 from cosine_digger.models import SimilarTracksData, Track
 

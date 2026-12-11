@@ -4,9 +4,17 @@
 
 Digger finds tracks that sound like one you love and plays them while you dig. It runs on your Mac or Linux computer and opens in your browser.
 
+Version 0.4.0 is in development. Install Git and [uv](https://docs.astral.sh/uv/), then run these commands in Terminal. uv installs Python if needed and uses the dependency versions in this checkout.
+
 ```sh
-curl -fsSL https://github.com/marcmuon/cosine-digger/releases/latest/download/start.sh | sh
+git clone https://github.com/marcmuon/cosine-digger.git
+cd cosine-digger
+uv sync --locked
+. .venv/bin/activate
+cosine-digger start
 ```
+
+In a new Terminal, go back to the checkout and run `. .venv/bin/activate` before using the commands below. You can also run a single command there with `uv run --locked cosine-digger status`.
 
 Your browser then asks for one thing: a cosine.club API key. Accounts are free: make one at [cosine.club](https://cosine.club) and copy the key from your [account page](https://cosine.club/account/api). With only that key you can search, dig, play and keep tracks.
 
@@ -207,7 +215,10 @@ cosine-digger playlist daily --dry-run   # see the next Daily's picks and why
 cosine-digger playlist weekly            # rebuild Digger Weekly now
 cosine-digger schedule install           # launchd on macOS, a crontab line on Linux
 cosine-digger doctor                     # check keys, YouTube login, music folder and database
+cosine-digger probe https://www.discogs.com/release/12345 --limit 5 --with-cosine
 ```
+
+`probe` prints details about a Discogs artist, label, release or master as JSON. Add `--with-cosine` to check which tracks cosine.club can find.
 
 `quick` turns a few tracks or albums into a private playlist and a why-list in seconds. `--deep` also follows labels and artists one hop. `--scorer` picks how seeds are combined: `rrf` (default, rank-based), `consensus` (rewards agreement across seeds) or `adventurous` (rewards tracks one seed loves). Without the app running, `schedule install` has your OS run `cosine-digger playlist due`.
 
@@ -230,14 +241,9 @@ No LLM runs inside the product; every "why" comes from the real route a track wa
 
 Your digs, keeps and passes, library rows, settings and YouTube login stay on your computer (`~/.cosine-digger/`, or `COSINE_DIGGER_HOME`). The app listens on 127.0.0.1 only: `cosine-digger start` always does, and `serve` does unless you change `COSINE_DIGGER_HOST` or run `serve --companion`. Companion mode listens on your network for the iPhone and iPad app and lets another device in only with the pairing token in `~/.cosine-digger/companion_token`; a paired device can search, dig, keep, pass and mark heard, send a dig to its YouTube playlist, and ask this computer to log in to YouTube from its Chrome. It can read what Setup shows (the schedule, your music and data folder paths, and the last four characters of each key) but can't change settings, read a whole key or paste a login. Network calls go to cosine.club (similarity), Discogs (labels, artists and credits), YouTube Music (your playlists) and, if you set a key, Exa (fresh releases). To play tracks, the page embeds YouTube's player, loaded from youtube.com.
 
-## From a checkout, or with Docker
+## Running from a checkout or with Docker
 
-You need Python 3.11+ and [uv](https://docs.astral.sh/uv/). From a checkout of this repo:
-
-```bash
-uv sync
-uv run cosine-digger start           # or `uv run cosine-digger serve --open` to keep it in this Terminal
-```
+Follow [Try Digger](#try-digger) to set up the checkout. To keep the app in your Terminal, run `cosine-digger serve --open`.
 
 `cosine-digger start` and `cosine-digger serve` read keys from a `.env` file in the folder you run them from, and from environment variables, which win over the file; [.env.example](.env.example) lists every setting. Keys from either show in Setup as read-only, with where they came from.
 
@@ -253,9 +259,23 @@ To scan music in Docker, uncomment the two music lines in [compose.yaml](compose
 
 ## Development
 
+Install Google Chrome for the browser tests, or set `SLICE_CHROMIUM_EXE` to the absolute path of a compatible Chromium executable. The installer tests also need zsh. Run the following from the checkout with Python 3.11, 3.12 or 3.13. The browser extra installs Playwright. `DIGGER_NO_SKIPS=1` makes a missing test dependency fail the run.
+
 ```bash
-uv sync --extra dev
-uv run pytest -q
+uv sync --locked --extra dev --extra browser
+DIGGER_NO_SKIPS=1 uv run --no-sync pytest -q -rs
+uv run --no-sync ruff check .
+uv run --no-sync mypy
+uv run --no-sync ruff format --check \
+  src/cosine_digger/{chrome_login,companion,config,discogs_probe,schedule}.py \
+  src/cosine_digger/commands/{_browser,probe,serve}.py src/cosine_digger/web/app.py tests/test_probe.py
+```
+
+Ruff checks Python errors across the repository. Formatting and type checks start with the modules above. The full test run includes all 13 scripted browser journeys. The macOS job also checks Chrome login with synthetic cookies. See [iOS tests](ios/README.md#tests) for the companion app.
+
+For individual checks, use these commands from a checkout with an existing Digger database.
+
+```bash
 uv run cosine-digger serve --reload    # restarts on code changes; the schedule stays off
 uv run scripts/slice_playthrough.py    # scripted journeys through the app in a browser (Playwright)
 sh scripts/done_check.sh               # add --live for the checks that call real services
@@ -264,11 +284,19 @@ uv run python scripts/bench.py         # dig timings against live services
 
 ## Update
 
-Run cosine-digger stop, then uv tool upgrade cosine-digger, then cosine-digger start. A Digger that's already running keeps the version it started with until it stops.
+In the checkout, stop Digger before updating so the next start uses the new version.
+
+```sh
+. .venv/bin/activate
+cosine-digger stop
+git pull --ff-only
+uv sync --locked
+cosine-digger start
+```
 
 ## Uninstall
 
-To remove Digger: run cosine-digger status and note the data folders it lists. If you set up a schedule, run cosine-digger schedule uninstall and the command it prints. Then run cosine-digger stop and uv tool uninstall cosine-digger. Your digs and keys stay in those folders; delete them to remove those too.
+Run `cosine-digger status` and note the data folders it lists. If you set up a schedule, run `cosine-digger schedule uninstall` and the command it prints. Then run `cosine-digger stop` and `deactivate`. You can now remove the checkout. Keep any local files you need, including a custom `.env`. By default your digs and keys stay in your data folder.
 
 ## Credits
 

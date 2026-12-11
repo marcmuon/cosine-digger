@@ -157,6 +157,31 @@ def test_loop_recovers_from_tick_failure_and_stops(cfg, monkeypatch, caplog):
         ]
 
 
+def test_stop_leaves_a_stuck_run_and_does_not_start_weekly(cfg, monkeypatch, caplog):
+    monkeypatch.setattr("cosine_digger.schedule.STOP_TIMEOUT_S", 0.05)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def runner(job, _):
+        calls.append(job)
+        entered.set()
+        release.wait(5)
+        return "finished"
+
+    loop = SchedulerLoop(cfg, runner, cfg.db_path)
+    loop.start()
+    try:
+        assert entered.wait(5)
+        loop.stop()
+        assert loop._thread.is_alive()
+        assert "Continuing shutdown" in caplog.text
+    finally:
+        release.set()
+        loop._thread.join(timeout=5)
+    assert not loop._thread.is_alive()
+    assert calls == ["daily"]
+
+
 @pytest.fixture
 def cli_config(cfg, monkeypatch):
     import cosine_digger.cli as cli

@@ -1,4 +1,5 @@
 """Shared configuration for the CLI, setup UI and container entry points."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -9,7 +10,7 @@ from pathlib import Path
 import re
 import tempfile
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
 
@@ -35,9 +36,19 @@ ENV_VARS = {
 SECRET_FIELDS = frozenset({"cosine_token", "discogs_token", "exa_api_key"})
 SETTINGS_KEYS = ENV_VARS.keys() - {"home"}
 
+
+def helper_env() -> dict[str, str]:
+    """Keep Digger credentials out of external programs without changing the server's environment."""
+    env = os.environ.copy()
+    for key in SECRET_FIELDS:
+        env.pop(ENV_VARS[key], None)
+    return env
+
+
 _CREDENTIAL = re.compile(
     r"(?i)\b(cookie|set-cookie|authorization|x-goog-authuser|x-api-key|api[_-]?key|token|sapisid\w*|\w*sid)"
-    r"(\s*[:=]\s*)[^\n]*")
+    r"(\s*[:=]\s*)[^\n]*"
+)
 _BEARER = re.compile(r"(?i)\b(bearer)(\s+)[^\s'\"]+")
 _HEADER_SAFE = re.compile(r"[\x21-\x7e]+")
 
@@ -153,11 +164,20 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
 
     settings_home = path(environ.get("COSINE_DIGGER_HOME", user_home / ".cosine-digger"))
     settings = _read_settings(settings_home)
-    values = {
-        "home": settings_home, "cosine_token": None, "discogs_token": None,
-        "exa_api_key": None, "music_dir": None, "youtube_target": "youtube",
-        "daily_time": "06:00", "weekly_day": "mon", "weekly_time": "06:00",
-        "daily_size": 20, "weekly_size": 50, "host": "127.0.0.1", "port": 8765,
+    values: dict[str, Any] = {
+        "home": settings_home,
+        "cosine_token": None,
+        "discogs_token": None,
+        "exa_api_key": None,
+        "music_dir": None,
+        "youtube_target": "youtube",
+        "daily_time": "06:00",
+        "weekly_day": "mon",
+        "weekly_time": "06:00",
+        "daily_size": 20,
+        "weekly_size": 50,
+        "host": "127.0.0.1",
+        "port": 8765,
     }
     sources: dict[str, Source] = {key: "default" for key in ENV_VARS}
     for key, env_key in ENV_VARS.items():

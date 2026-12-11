@@ -3,7 +3,7 @@
 # ///
 """Complete slice journeys through the CLI, HTTP, SQLite and mounted player.
 
-Run with uv after uv sync --frozen --extra dev. The PEP 723 environment owns
+Run with uv after uv sync --locked --extra dev --extra browser. The PEP 723 environment owns
 Playwright; the CLI subprocess uses the repository's synced environment.
 """
 
@@ -29,7 +29,6 @@ import threading
 import time
 import traceback
 from urllib.request import ProxyHandler, build_opener
-from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -504,7 +503,7 @@ def sandbox_server(source, report, *, live=False, env_file=None):
             (home / "settings.json").write_text(json.dumps({"daily_size": 10, "weekly_size": 15}))
             executable = ROOT / ".venv" / "bin" / "cosine-digger"
             if not executable.is_file():
-                raise RunFailure("Repository environment missing; run uv sync --frozen --extra dev")
+                raise RunFailure("Repository environment missing; run uv sync --locked --extra dev --extra browser")
             port = free_port()
             report["framework"].update({"port": port, "scheduler": False, "backup_method": "sqlite3.Connection.backup",
                                         "fixture_gate": not live, "stub_gate": not live})
@@ -1479,7 +1478,7 @@ def trail_group(page,server,directory,report):
     page.locator(".trail-kept-row").first.click()
     check(report,group,"kept navigation uses track token",True,page.evaluate("store.getState().ui.route.sel.startsWith('track:')"))
     screenshot(page,directory,report,"SS40-1440",group=group)
-    second=start_fixture(page,server,"seed-b")
+    start_fixture(page,server,"seed-b")
     check(report,group,"other dig names playing source and no local playing marker",[True,0],
           ["from " in page.locator("#lcd-from").inner_text(),page.locator(".trail-playing:not([hidden])").count()])
     page.get_by_role("button",name="Switch dig",exact=True).click()
@@ -1581,7 +1580,7 @@ def failure_checks(page,server,directory,report):
         text=page.locator("#stepmap-region").inner_text()+page.locator("#inspector-region").inner_text()
         check(report,group,name+" state copy and no fabricated hub",[True,0],[expected in text,len(snapshot(page,identity)["snapshot"]["hubs"])])
         screenshot(page,directory,report,"PT09-"+name+"-1440",group=group)
-    unindexed=start_fixture(page,server,"unindexed")
+    start_fixture(page,server,"unindexed")
     check(report,group,"unindexed file names substitute recordings",True,"Your file '" in page.locator("#step-region").inner_text() and "Using" in page.locator("#step-region").inner_text())
     screenshot(page,directory,report,"SS22-1440",group=group)
     missing=start_fixture(page,server,"missing")

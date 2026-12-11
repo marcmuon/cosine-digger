@@ -25,7 +25,6 @@ from fastapi.testclient import TestClient
 
 from cosine_digger import chain, discogs, storage
 import cosine_digger.client as client_module
-from cosine_digger.api import _key
 from cosine_digger.client import BASE_URL, CosineClient, CosineRequestError
 from cosine_digger.config import AppConfig
 from cosine_digger.locks import LockTimeout
@@ -36,7 +35,6 @@ from cosine_digger.web.slice_jobs import SliceRuntime
 from cosine_digger.web.slice_library import run_label_enrichment
 from tests.ports import bind_loopback
 from tests.test_slice_chain import Providers as MoveProviders, point, release_payload, track
-from tests.test_slice_storage import batch
 
 
 def eventually(check, seconds=8):
@@ -983,7 +981,7 @@ def test_thread_start_and_callback_failure_roll_back_without_provider_calls(make
 
     def create(conn):
         dig_id = storage.create_dig(conn, [seed()])
-        identity = storage.create_step(conn, dig_id=dig_id, parent_id=None, origins=[seed()], move="seed", further=False)
+        storage.create_step(conn, dig_id=dig_id, parent_id=None, origins=[seed()], move="seed", further=False)
         raise ValueError("invalid admission")
 
     with pytest.raises(ValueError, match="invalid admission"):

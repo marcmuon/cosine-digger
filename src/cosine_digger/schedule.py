@@ -1,4 +1,5 @@
 """Local calendar schedules, persisted runs, and an embeddable scheduler."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -15,6 +16,8 @@ from .config import AppConfig
 JOBS = ("daily", "weekly")
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 logger = logging.getLogger(__name__)
+# Allow a normal YouTube verification (up to 20 seconds) to finish on exit.
+STOP_TIMEOUT_S = 30
 
 
 def latest_occurrence(job: str, cfg: AppConfig, now: datetime) -> datetime:
@@ -88,8 +91,13 @@ STALE_AFTER_S = 3600
 
 
 def claim(
-    conn: sqlite3.Connection, job: str, scheduled_for: datetime, scheduled_iso: str,
-    now: datetime, stale_after_s: float = STALE_AFTER_S, retry_after_s: float = 0,
+    conn: sqlite3.Connection,
+    job: str,
+    scheduled_for: datetime,
+    scheduled_iso: str,
+    now: datetime,
+    stale_after_s: float = STALE_AFTER_S,
+    retry_after_s: float = 0,
 ) -> int | None:
     """Atomically mark a due job as running, unless another process (the app's
     scheduler and an OS-installed schedule can both be live) holds a fresh
@@ -101,8 +109,8 @@ def claim(
     conn.execute("BEGIN IMMEDIATE")
     try:
         running = conn.execute(
-            "SELECT started_at FROM job_runs WHERE job = ? AND status = 'running' "
-            "ORDER BY id DESC LIMIT 1", (job,)).fetchone()
+            "SELECT started_at FROM job_runs WHERE job = ? AND status = 'running' ORDER BY id DESC LIMIT 1", (job,)
+        ).fetchone()
         if running and now.timestamp() - datetime.fromisoformat(running[0]).timestamp() < stale_after_s:
             conn.rollback()
             return None
@@ -116,7 +124,8 @@ def claim(
             return None
         cursor = conn.execute(
             "INSERT INTO job_runs (job, scheduled_for, started_at, status) VALUES (?, ?, ?, 'running')",
-            (job, scheduled_iso, datetime.now(timezone.utc).isoformat()))
+            (job, scheduled_iso, datetime.now(timezone.utc).isoformat()),
+        )
         conn.commit()
         return cursor.lastrowid
     except BaseException:
@@ -144,12 +153,16 @@ def run_due(
     runner: Callable[[str, datetime], str],
     now: datetime | None = None,
     retry_after_s: float = 3600,
+    *,
+    stop: threading.Event | None = None,
 ) -> list[dict]:
     """Run due jobs independently; a failed job stays due and is retried once
     ``retry_after_s`` has passed since its last failure (not on every tick)."""
     now = now if now is not None else datetime.now()
     results = []
     for job, scheduled_for in due_jobs(cfg, now, lambda job: last_success(conn, job)):
+        if stop is not None and stop.is_set():
+            break
         failed = last_failure(conn, job)
         # timestamp() reads naive values as local time, aware ones exactly.
         if failed is not None and now.timestamp() - failed.timestamp() < retry_after_s:
@@ -169,10 +182,15 @@ def run_due(
         else:
             status = "ok"
         storage.job_finish(conn, run_id, status, detail)
-        results.append({
-            "job": job, "run_id": run_id, "scheduled_for": scheduled_iso,
-            "status": status, "detail": detail,
-        })
+        results.append(
+            {
+                "job": job,
+                "run_id": run_id,
+                "scheduled_for": scheduled_iso,
+                "status": status,
+                "detail": detail,
+            }
+        )
     return results
 
 
@@ -180,8 +198,11 @@ class SchedulerLoop:
     """Run immediately, then poll until stopped; each tick owns its connection."""
 
     def __init__(
-        self, cfg: AppConfig, runner: Callable[[str, datetime], str],
-        db_path: str | Path, interval_s: float = 300,
+        self,
+        cfg: AppConfig,
+        runner: Callable[[str, datetime], str],
+        db_path: str | Path,
+        interval_s: float = 300,
     ) -> None:
         if interval_s <= 0:
             raise ValueError("interval_s must be positive")
@@ -202,14 +223,20 @@ class SchedulerLoop:
     def stop(self) -> None:
         self._stop.set()
         if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join()
+            self._thread.join(timeout=STOP_TIMEOUT_S)
+            if self._thread.is_alive():
+                logger.warning(
+                    "Scheduler still running after %s seconds. Continuing shutdown. "
+                    "The scheduled playlist may be incomplete.",
+                    STOP_TIMEOUT_S,
+                )
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
                 with closing(storage.connect(self.db_path)) as conn:
                     storage.migrate(conn)
-                    run_due(conn, self.cfg, self.runner)
+                    run_due(conn, self.cfg, self.runner, stop=self._stop)
             except Exception:
                 logger.exception("Scheduler tick failed")
             self._stop.wait(self.interval_s)

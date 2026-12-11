@@ -584,7 +584,7 @@ def label_dig(
         console.print(f"[bold]Label:[/] {label_info.name}")
 
         # Fetch releases from label
-        console.print(f"[dim]Fetching releases...[/dim]")
+        console.print("[dim]Fetching releases...[/dim]")
         releases = fetch_label_releases(label_id, limit=50)
         if not releases:
             console.print("[red]No releases found for this label.[/]")
@@ -808,7 +808,7 @@ def artist_dig(
 
     # Fetch artist's discography
     try:
-        console.print(f"[dim]Fetching discography...[/dim]")
+        console.print("[dim]Fetching discography...[/dim]")
         artist_releases = fetch_artist_releases(artist_id, limit=max_seeds * 2)
         if not artist_releases:
             console.print("[red]No releases found in discography.[/]")
@@ -1018,7 +1018,7 @@ def producer_dig(
     excluded_artist_names = {_normalize_artist(credit.name) for credit in credits}
 
     # Fetch discographies and collect seed candidates
-    console.print(f"[dim]Fetching discographies...[/dim]")
+    console.print("[dim]Fetching discographies...[/dim]")
     seed_candidates: list[tuple[str, str, str]] = []  # (producer_id, producer_name, query)
 
     releases_per_producer = max(1, max_seeds // len(credits) + 1)
@@ -1584,7 +1584,7 @@ def taste_scan_cmd(
         else:
             console.print(f"[green]Added {new_count} new files.[/] DB now has {total} tracks.")
 
-    console.print(f"Run [bold]cosine-digger taste-dig[/bold] to discover music from your library.")
+    console.print("Run [bold]cosine-digger taste-dig[/bold] to discover music from your library.")
 
 
 @app.command(name="taste-dig")
@@ -1655,7 +1655,7 @@ def taste_dig_cmd(
 @app.command(name="next")
 def next_cmd():
     """Review your discoveries -- save, pass, or dig deeper."""
-    import webbrowser
+    from .commands.serve import open_browser
     from urllib.parse import quote as url_quote
     from .leads import detect_leads, get_lead_tracks, mute_lead, record_event, get_unactioned_results
     from .session import list_sessions
@@ -1783,12 +1783,7 @@ def next_cmd():
             elif cmd == "p":
                 yt_query = url_quote(f"{t['artist']} {t['track_name']}")
                 yt_url = f"https://www.youtube.com/results?search_query={yt_query}"
-                if is_tty:
-                    try:
-                        webbrowser.open(yt_url)
-                    except Exception:
-                        console.print(f"[dim]{yt_url}[/dim]")
-                else:
+                if not is_tty or not open_browser(yt_url):
                     console.print(f"[dim]{yt_url}[/dim]")
                 # Don't advance -- let user listen then act
             elif cmd in ("m", "n"):
@@ -2024,7 +2019,7 @@ def saved_cmd(
             is_tty = sys.stdout.isatty() and sys.stdin.isatty()
             if is_tty:
                 try:
-                    raw = input(f"\nDig from which? Enter numbers (e.g. 1,3,5) or [a]ll: ").strip().lower()
+                    raw = input("\nDig from which? Enter numbers (e.g. 1,3,5) or [a]ll: ").strip().lower()
                 except (KeyboardInterrupt, EOFError):
                     return
                 if not raw or raw.startswith("q"):

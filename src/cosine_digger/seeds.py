@@ -356,7 +356,7 @@ def resolve_seed(
         if not label_id:
             say(f"[yellow]Could not parse label ID from URL:[/] {seed}")
             return []
-        say(f"[dim]Resolving label releases...[/dim]")
+        say("[dim]Resolving label releases...[/dim]")
         try:
             releases = fetch_label_releases(label_id, limit=5, client=discogs_client)
         except DiscogsError as exc:
@@ -393,7 +393,7 @@ def resolve_seed(
         if not artist_id:
             say(f"[yellow]Could not parse artist ID from URL:[/] {seed}")
             return []
-        say(f"[dim]Resolving artist releases...[/dim]")
+        say("[dim]Resolving artist releases...[/dim]")
         try:
             releases = fetch_artist_releases(artist_id, limit=5, client=discogs_client)
         except DiscogsError as exc:

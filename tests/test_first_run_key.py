@@ -149,8 +149,21 @@ def assert_no_key_left(server, ui):
 
 
 def files_with_key(server, keys=SECRETS):
-    return sorted(path.name for path in server.home.rglob("*")
-                  if path.is_file() and any(key.encode() in path.read_bytes() for key in keys))
+    matches = []
+    for path in server.home.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            contents = path.read_bytes()
+        except FileNotFoundError:
+            # SQLite unlinks these when its last connection closes, even
+            # between is_file() and read_bytes(). Still inspect them if present.
+            if path.name in {"taste.db-shm", "taste.db-wal"}:
+                continue
+            raise
+        if any(key.encode() in contents for key in keys):
+            matches.append(path.name)
+    return sorted(matches)
 
 
 def settings(server):

@@ -379,7 +379,7 @@ def test_login_accepts_every_way_a_browser_copies_headers(tmp_path, pasted):
     assert (tmp_path / "auth.json").stat().st_mode & 0o777 == 0o600
 
 
-def test_login_normalizes_normal_youtube_com_headers(tmp_path):
+def test_login_normalizes_normal_youtube_com_headers(tmp_path, offline_visitor_id):
     from ytmusicapi import YTMusic
     from ytmusicapi.auth.types import AuthType
 
@@ -416,7 +416,7 @@ def test_login_normalizes_normal_youtube_com_headers(tmp_path):
     assert YTMusic(str(min_path)).auth_type == AuthType.BROWSER
 
 
-def test_login_accepts_firefox_curl_ansi_c_quoting_and_cookie_quirks(tmp_path):
+def test_login_accepts_firefox_curl_ansi_c_quoting_and_cookie_quirks(tmp_path, offline_visitor_id):
     """Firefox 'Copy as cURL' uses POSIX $'...' ANSI-C quoting whenever a header
     or --data-raw payload has an apostrophe or non-ASCII text, emits Alt-Used/TE/
     Priority headers, and under ETP can send SAPISID without __Secure-3PAPISID."""

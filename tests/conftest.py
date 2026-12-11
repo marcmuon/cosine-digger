@@ -1,9 +1,13 @@
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
 from cosine_digger import client, config, discogs
+
+# These tests call macOS CommonCrypto. The macOS job runs them with no skips.
+collect_ignore = [] if sys.platform == "darwin" else ["test_chrome_login.py"]
 
 
 def pytest_terminal_summary(terminalreporter):
@@ -53,6 +57,12 @@ def _no_discogs_album_search(monkeypatch):
 def _no_real_chrome(monkeypatch, tmp_path):
     """Log in from Chrome reads the real profile folder; tests point it at an empty one."""
     monkeypatch.setattr("cosine_digger.chrome_login.CHROME_DIR", tmp_path / "no-chrome")
+
+
+@pytest.fixture
+def offline_visitor_id(monkeypatch):
+    """YTMusic fetches this from YouTube even when just parsing synthetic login headers."""
+    monkeypatch.setattr("ytmusicapi.ytmusic.get_visitor_id", lambda _: {"X-Goog-Visitor-Id": "fixture"})
 
 
 @pytest.fixture(autouse=True)
