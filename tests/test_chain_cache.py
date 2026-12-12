@@ -122,13 +122,25 @@ def test_pacing_counts_request_duration_and_ignores_hits(monkeypatch, clock):
 
 
 def test_no_cache_still_paces_from_last_real_request(monkeypatch, clock):
-    mock_network(monkeypatch, lambda request: httpx.Response(200, json={}))
-    client, tracker = chain.make_rate_limited_client(budget=2)
+    sent = []
+
+    def send(request):
+        sent.append(clock.now)
+        return httpx.Response(200, json={})
+
+    def sleep(seconds):
+        # The second request wakes late on a busy machine.
+        clock.sleep(seconds + (0.8 if len(sent) == 1 else 0))
+
+    monkeypatch.setattr(discogs.time, "sleep", sleep)
+    mock_network(monkeypatch, send)
+    client, tracker = chain.make_rate_limited_client(budget=3)
     with client:
         client.get(URL)
         assert clock.sleeps == []
         client.get(URL)
-    assert clock.sleeps == pytest.approx([1.1])
+        client.get(URL)
+    assert [b - a for a, b in zip(sent, sent[1:])] == pytest.approx([1.9, 1.1])
     assert tracker.remaining == 0
 
 

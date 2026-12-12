@@ -34,13 +34,16 @@ def pace(backoff: float = 0.0) -> None:
     """Wait for this process's next Discogs request slot (``backoff`` pushes
     it at least that far out, e.g. after a 429)."""
     global _next_slot
+    retry_at = time.monotonic() + backoff
     with _pace_lock:
-        now = time.monotonic()
-        slot = max(now + backoff, _next_slot)
-        _next_slot = slot + PACE_S
-    wait = slot - now
-    if wait > 0:
-        time.sleep(wait)
+        wait = max(retry_at, _next_slot) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        # A late wake-up must also push back the next caller. Release the
+        # lock before the network request so its duration counts toward the gap.
+        _next_slot = time.monotonic() + PACE_S
+
+
 try:
     _VERSION = version("cosine-digger")
 except PackageNotFoundError:  # run from a source tree that was never installed

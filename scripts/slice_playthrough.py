@@ -1766,30 +1766,36 @@ def territory_group(page,server,directory,report):
     root=start_fixture(page,server)
     original=snapshot(page,root)
     source=picks(page,root["step_id"])
-    identities=[root]
-    for pick in source[:24]:
-        identity=page.evaluate("p=>shell.api.request('POST','/api/steps',{parent_step_id:p.source_step_id,origins:[p],move:'track',further:false})",point_for(pick))
+    identities = [root]
+    known = {root["step_id"]}
+
+    def add_step(pick):
+        identity = page.evaluate("""p => shell.api.request('POST','/api/steps',{
+            parent_step_id:p.source_step_id, origins:[p], move:'track', further:false
+        })""", point_for(pick))
+        if identity["step_id"] in known:
+            return []
+        known.add(identity["step_id"])
         identities.append(identity)
+        # Each job scans the copied library. Starting 24 scans together can
+        # stall the first one before it produces a single pick on CI.
+        completed = wait_http_steps(page, "/api/steps/" + identity["step_id"])
+        return completed["snapshot"]["picks"]
+
+    children = []
+    for pick in source[:24]:
+        children.extend(add_step(pick))
     # Real admission/exclusion rules can leave a child with fewer than fifteen
     # picks. Fill from additional children until forty distinct steps exist.
-    known={identity["step_id"] for identity in identities}
-    for parent in list(identities[1:]):
-        if len(known)==40:
+    for pick in children:
+        if len(known) == 40:
             break
-        completed = wait_http_steps(page, "/api/steps/" + parent["step_id"])
-        for pick in completed["snapshot"]["picks"]:
-            if len(known)==40:
-                break
-            identity=page.evaluate("p=>shell.api.request('POST','/api/steps',{parent_step_id:p.source_step_id,origins:[p],move:'track',further:false})",point_for(pick))
-            if identity["step_id"] not in known:
-                identities.append(identity)
-                known.add(identity["step_id"])
-    if len(known)!=40:
+        add_step(pick)
+    if len(known) != 40:
         raise RunFailure("HTTP fixture could not create forty distinct steps")
     wait_http_steps(page, "/api/digs/" + root["dig_id"])
     open_step(page,identities[-1])
-    # Hydrate the saved fixture through the normal app lifecycle, clearing
-    # followers started while its forty HTTP-created jobs were still running.
+    # Hydrate all forty saved steps through the normal app lifecycle.
     page.reload()
     boot(page,stub=True)
     page.wait_for_function("id=>{const s=store.getState(),ids=s.steps.byDig[id]||[]; return ids.length===40 && ids.every(id=>s.steps.byId[id].status==='done');}",arg=root["dig_id"],timeout=60000)

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from cosine_digger.cli import app
@@ -48,9 +49,16 @@ def test_probe_release_and_look_up_a_track(monkeypatch, tmp_path, status):
     assert report["cosine_probe"]["items"][0]["match"]["id"] == "song-1"
 
 
-@pytest.mark.parametrize("args", [["unknown"], ["https://www.discogs.com/label/1", "--limit", "0"]])
-def test_probe_rejects_invalid_input(tmp_path, monkeypatch, args):
+@pytest.mark.parametrize(
+    ("args", "code", "message"),
+    [
+        (["unknown"], 1, "Unsupported Discogs URL"),
+        (["https://www.discogs.com/label/1", "--limit", "0"], 2, "Invalid value for '--limit'"),
+    ],
+)
+def test_probe_rejects_invalid_input(tmp_path, monkeypatch, args, code, message):
     monkeypatch.setenv("COSINE_DIGGER_HOME", str(tmp_path))
     result = CliRunner().invoke(app, ["probe", *args])
-    assert result.exit_code != 0
-    assert "Unsupported Discogs URL" in result.output or "--limit" in result.output
+    assert result.exit_code == code
+    assert message in unstyle(result.stderr)
+    assert not result.stdout
