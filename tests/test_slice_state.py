@@ -204,3 +204,30 @@ def test_fx6_07_bounded_streams(world):
     wait_complete(page, children[1]["step_id"])
     assert page.evaluate("store.getState().ui.route.stepId") == children[0]["step_id"]
     assert page.evaluate("store.getState().player.current.stepId") == root["step_id"]
+
+
+def test_keeps_shelf_refreshes_when_background_facts_arrive(world):
+    page = world.page
+    gate = world.providers.block("facts")
+    root = start(world)
+    wait_complete(page, root["step_id"], terminal=False)
+    assert gate.entered.wait(3)
+    kept = next(pick for pick in picks(page, root["step_id"]) if pick["facts_state"] == "loading")
+    page.evaluate("""pick => store.actions.judge({
+      trackKey: pick.track_key, stepId: pick.step_id, verdict: 'keep', mode: 'key'})""", kept)
+    page.evaluate("store.actions.openRoute({page: 'keeps'})")
+    page.wait_for_function("store.getState().ui.route.page === 'keeps'")
+    page.wait_for_function("store.getState().ui.library.keeps.status === 'ready'")
+    before = page.evaluate("store.getState().ui.library.keeps.items[0]")
+    assert before["track_key"] == kept["track_key"]
+    assert before["year"] is None and before["styles"] == []
+
+    gate.released.set()
+    wait_complete(page, root["step_id"])
+    expected = page.evaluate("async () => (await api.request('GET', '/api/library/keeps')).keeps[0]")
+    assert expected["year"] is not None and expected["styles"]
+    page.wait_for_function("""expected => {
+      const keep = store.getState().ui.library.keeps.items.find(item => item.track_key === expected.track_key);
+      return keep && keep.year === expected.year &&
+        JSON.stringify(keep.styles) === JSON.stringify(expected.styles);
+    }""", arg=expected, timeout=20000)

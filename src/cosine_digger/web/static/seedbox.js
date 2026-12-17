@@ -289,7 +289,7 @@ export function mountSeedbox(root, ctx) {
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id)).slice(0, 5);
     recent.hidden = !digs.length;
     const routes = digs.map((dig) => ({dig: {...dig,
-      kept_count: s.steps.byDig[dig.id] ? selectors.keepsForDig(s, dig.id).length : dig.kept_count},
+      kept_here_count: selectors.digPicksLoaded(s, dig.id) ? selectors.keptHereCount(s, dig.id) : dig.kept_here_count ?? 0},
       stepId: s.ui.lastStepByDig[dig.id] || dig.last_step_id || dig.root_step_id}));
     const signature = JSON.stringify(routes);
     if (signature !== recentSignature) {
@@ -303,7 +303,7 @@ export function mountSeedbox(root, ctx) {
             if (singleClick(event)) actions.openRoute(route).catch(report);
           }, ondblclick: stopDoubleClick}, h('strong', {title: dig.name}, dig.name),
           h('span', {className: 'seedbox-aside'}, text('S-SB-RECENT-META',
-            {when: formatWhen(dig.created_at), s: dig.step_count, k: dig.kept_count})));
+            {when: formatWhen(dig.created_at), s: dig.step_count, k: dig.kept_here_count})));
       }));
     }
   }

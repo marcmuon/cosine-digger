@@ -17,7 +17,7 @@ from ..client import CosineClientError, CosineHTTPError, CosineKeyMissing, failu
 from ..config import usable_key
 from ..slice_types import MoveKind, Point, StepIdentity
 from .slice_jobs import SliceRuntime
-from .slice_library import label_overview, run_label_enrichment
+from .slice_library import digs_library, keeps_library, label_overview, run_label_enrichment
 
 
 class Body(BaseModel):
@@ -495,6 +495,14 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
     @app.get("/api/library/labels")
     def labels():
         return read(label_overview)
+
+    @app.get("/api/library/digs")
+    def library_digs():
+        return read(digs_library)
+
+    @app.get("/api/library/keeps")
+    def library_keeps():
+        return read(keeps_library)
 
     @app.post("/api/library/labels/enrich")
     def enrich(body: EnrichmentBody):

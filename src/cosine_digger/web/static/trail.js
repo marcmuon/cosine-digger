@@ -11,13 +11,11 @@ function youtubeLogin(s, digId) {
 }
 
 export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
-  const records = new Map(), keptRecords = new Map(), menuRecords = new Map(), disposers = [];
+  const records = new Map(), keptRecords = new Map(), disposers = [];
   const narrow = matchMedia('(max-width: 1279px)');
-  let focusKey = null, restoringFocus = false, switcherOpen = false, destroyed = false;
+  let focusKey = null, restoringFocus = false, destroyed = false;
   const name = h('h2', {className: 'trail-name'});
-  const switchButton = h('button', {type: 'button', className: 'btn btn--small trail-switch',
-    'data-action': 'switch', 'aria-label': text('S-TR-SWITCH'), 'aria-haspopup': 'menu',
-    'aria-expanded': false, 'aria-controls': 'trail-switcher'}, '▾');
+  const allDigs = h('a', {className: 'btn btn--small trail-all-digs', href: '#digs'}, text('S-TR-ALL-DIGS'));
   const meta = h('p', {className: 'trail-meta'});
   // The dig as a private YouTube Music playlist: it plays on in another tab, where Digger's player pauses.
   const ytOpen = h('a', {className: 'btn btn--small btn--yt trail-yt-open', target: '_blank', hidden: true},
@@ -25,7 +23,7 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
   const ytSend = h('button', {type: 'button', className: 'btn btn--small trail-yt-send', 'data-action': 'youtube'});
   const ytStatus = h('p', {className: 'trail-yt-status', hidden: true});
   const youtube = h('div', {className: 'trail-yt'}, ytOpen, ytSend, ytStatus);
-  const header = h('header', {className: 'trail-header'}, h('div', {className: 'trail-heading'}, name, switchButton),
+  const header = h('header', {className: 'trail-header'}, h('div', {className: 'trail-heading'}, name, allDigs),
     meta, youtube);
   const tree = h('div', {className: 'trail-tree', role: 'tree', 'aria-label': 'Trail'});
   const keptLabel = h('span');
@@ -34,11 +32,9 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
     'data-action': 'kept', 'aria-controls': 'trail-kept-list', 'aria-expanded': false}, keptGlyph, keptLabel);
   const keptList = h('div', {id: 'trail-kept-list', className: 'trail-kept-list'});
   const kept = h('section', {className: 'trail-kept'}, keptButton, keptList);
-  const menu = h('div', {id: 'trail-switcher', className: 'trail-switcher', role: 'menu',
-    'aria-label': text('S-TR-SWITCH'), hidden: true});
   const panel = h('div', {className: 'trail-panel'},
     h('div', {className: 'trail-scroll'}, header, tree, kept),
-    h('p', {className: 'trail-legend'}, text('S-TR-LEGEND')), menu);
+    h('p', {className: 'trail-legend'}, text('S-TR-LEGEND')));
   root.classList.add('trail');
   root.replaceChildren(panel);
 
@@ -135,9 +131,6 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
         run(store.actions.exportDig(digId));
         break;
       }
-      case 'switch': store.actions.setSwitcher(!s.ui.switcher); break;
-      case 'new': run(store.actions.openNewDig()); break;
-      case 'dig': run(store.actions.openRoute({page: 'dig', digId: control.dataset.digId, view: s.ui.route.view})); break;
       case 'open-kept': run(openStep(control.dataset.digId, control.dataset.stepId, control.dataset.pointId)); break;
     }
   });
@@ -151,15 +144,6 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
       if (event.key === 'Enter') { if (!event.repeat) row.click(); }
       else focusRow(items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
         Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))]);
-    } else if (menu.contains(event.target) && ['ArrowUp', 'ArrowDown', 'Home', 'End', 'Escape'].includes(event.key)) {
-      event.preventDefault(); event.stopPropagation();
-      if (event.key === 'Escape') store.actions.setSwitcher(false);
-      else {
-        const items = [...menu.children], index = items.indexOf(document.activeElement);
-        const next = items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
-          Math.max(0, Math.min(items.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))];
-        next?.focus({preventScroll: true}); next?.scrollIntoView({block: 'nearest', behavior: 'auto'});
-      }
     }
   });
   listen(root, 'pointerenter', () => setRail(true));
@@ -174,11 +158,7 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
   });
   listen(root, 'focusout', (event) => {
     if (root.contains(event.relatedTarget)) return;
-    if (store.getState().ui.switcher) store.actions.setSwitcher(false);
     setRail(false);
-  });
-  listen(document, 'pointerdown', (event) => {
-    if (!root.contains(event.target) && store.getState().ui.switcher) store.actions.setSwitcher(false);
   });
   listen(narrow, 'change', () => {
     if (!narrow.matches && store.getState().ui.trailRail) store.actions.setTrailRail(false);
@@ -299,32 +279,6 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
     reconcile(keptList, nodes);
     for (const [key, record] of keptRecords) if (!nodes.includes(record.node)) keptRecords.delete(key);
   }
-  function renderSwitcher(s) {
-    const options = [{id: 'new', label: text('S-TR-NEW'), action: 'new', href: formatRoute({page: 'dig'})},
-      ...s.digs.order.slice(0, 10).map((id) => {
-        const dig = s.digs.byId[id], loaded = !!s.steps.byDig[id];
-        return {id, action: 'dig', href: formatRoute({page: 'dig', digId: id,
-          stepId: s.ui.lastStepByDig[id] || dig.last_step_id || dig.root_step_id, view: s.ui.route.view}),
-        label: text('S-TR-SWITCH-ROW', {digName: dig.name, when: formatWhen(dig.created_at),
-          s: loaded ? s.steps.byDig[id].length : dig.step_count, k: loaded ? selectors.keepsForDig(s, id).length : dig.kept_count})};
-      })];
-    const nodes = options.map((item) => {
-      if (!menuRecords.has(item.id)) menuRecords.set(item.id, h('a', {role: 'menuitem', className: 'trail-switcher-row'}));
-      const node = menuRecords.get(item.id);
-      node.textContent = item.label; node.title = item.label; node.href = item.href;
-      node.dataset.action = item.action; node.dataset.digId = item.id;
-      node.tabIndex = -1;
-      return node;
-    });
-    reconcile(menu, nodes);
-    for (const [id, node] of menuRecords) if (!nodes.includes(node)) menuRecords.delete(id);
-    switchButton.setAttribute('aria-expanded', String(s.ui.switcher));
-    menu.hidden = !s.ui.switcher;
-    const opening = s.ui.switcher && !switcherOpen, closing = !s.ui.switcher && switcherOpen;
-    switcherOpen = s.ui.switcher;
-    if (opening) nodes[0]?.focus({preventScroll: true});
-    else if (closing && menu.contains(document.activeElement)) switchButton.focus({preventScroll: true});
-  }
   function renderYouTube(s, dig) {
     const sent = s.ui.digExports[dig.id], url = safeUrl(dig.youtube_playlist_url), login = youtubeLogin(s, dig.id);
     const yt = youtubeTarget(s.ui.settings), ytParams = {service: yt.name, yt: yt.short};
@@ -361,14 +315,14 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
   function render(s) {
     followPlaylistTabs(s);
     const dig = selectors.viewedDig(s);
-    if (!dig) { menu.hidden = true; switcherOpen = false; return; }
+    if (!dig) return;
     if (narrow.matches && !s.ui.trailRail && root.contains(document.activeElement) && !tree.contains(document.activeElement)) {
       restoringFocus = true; focusRow(records.get(`step:${s.ui.route.stepId}`)?.node); restoringFocus = false;
     }
     root.dataset.rail = String(narrow.matches); root.dataset.expanded = String(!!s.ui.trailRail);
     name.textContent = dig.name; name.title = dig.name;
-    meta.textContent = text('S-TR-META', {s: dig.step_count, k: dig.kept_count});
-    renderYouTube(s, dig); renderTree(s, dig.id); renderKept(s, dig.id); renderSwitcher(s);
+    meta.textContent = text('S-TR-META', {s: dig.step_count, h: dig.kept_here_count, v: dig.keeps_seen_count});
+    renderYouTube(s, dig); renderTree(s, dig.id); renderKept(s, dig.id);
   }
   const unsubscribe = store.subscribe(render);
   render(store.getState());

@@ -201,6 +201,7 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
       h('a', {className: 'inspector-link', href: youtube, target: '_blank'},
         pick.video_id ? `Open in ${yt.name} ↗` : `Search ${yt.name} ↗`));
     return [title(nameOf(pick), pick.facts?.source === 'discogs' ? pick.facts.thumb : null), actions,
+      h('p', {className: 'inspector-muted inspector-keep-help'}, text('S-INS-KEEP-HELP')),
       pick.step_id !== step.id && h('p', {className: 'inspector-muted'}, text('S-ROW-GONE-DIVIDER', {c: step.diff.gone_picks.length, n: source.number}),
         openLink(s, source.id, source.dig_id, selectionId(pointOf(pick)), text('S-INS-ORIGIN-FROM', {p: source.number}), 'gone-source')),
       why(pick, source, selectors.orderedPicks(s, pick.step_id)), alsoIn(s, pick, marks), facts(s, pick, source, step)];

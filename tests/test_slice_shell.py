@@ -26,6 +26,8 @@ COMPONENTS = {
     "feeds": ["mountFeeds"],
     "setup": ["mountSetup"],
     "connect": ["mountConnect"],
+    "digs": ["mountDigs"],
+    "keeps": ["mountKeeps"],
 }
 
 
@@ -266,7 +268,8 @@ def test_safe_dom_catalog_local_times_fonts_and_original_tokens(world):
         clicked:window.clicked,htmlRejected,srcdocRejected,outsideRejected,aria:box.getAttribute('aria-disabled'),tokens,
         variants:[dom.text('S-SB-BTN',{n:1}),dom.text('S-SB-BTN',{n:2,kind:'seed'}),
           dom.text('S-LCD-FROM',{n:2,sentence:'Sounds like the label Ilian Tape'}),
-          dom.text('S-SB-RECENT-META',{when:'15:07',s:1,k:0})],
+          dom.text('S-SB-RECENT-META',{when:'15:07',s:1,k:0}),
+          dom.text('S-TR-META',{s:2,h:1,v:1})],
         times:[dom.formatWhen('2026-10-01T15:07:00',{now:'2026-10-01T22:00:00'}),
           dom.formatWhen('2026-10-02T15:07:00',{now:'2026-10-01T22:00:00'}),dom.formatWhen('bad')],
         fonts:[...document.fonts].map(font => ({family:font.family,status:font.status}))
@@ -279,7 +282,8 @@ def test_safe_dom_catalog_local_times_fonts_and_original_tokens(world):
     assert result["outsideRejected"]
     assert result["clicked"] and "noopener" in result["rel"] and "<img src=x onerror=alert(1)>" in result["text"]
     assert result["variants"] == ["Dig from 1 track ▸", "Dig from 2 seeds ▸",
-                                  "from step 2: sounds like the label Ilian Tape", "15:07 · 1 step"]
+                                  "from step 2: sounds like the label Ilian Tape", "15:07 · 1 step",
+                                  "2 steps · 1 kept here · 1 keep seen"]
     assert result["times"] == ["15:07", "Fri 2 Oct 15:07", ""]
     catalog = (Path(__file__).parents[1] / "docs/slice/product-ux.md").read_text().split("## 8. String catalog")[1].split("## 9.")[0]
     for line in catalog.splitlines():

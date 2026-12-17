@@ -1323,18 +1323,23 @@ def get_dig(conn: sqlite3.Connection, dig_id: str, *, legacy: dict | None = None
         dig["root_step_id"] = next((row["id"] for row in rows if row["parent_id"] is None), None)
         dig["last_step_id"] = rows[-1]["id"] if rows else None
         dig["step_count"] = len(rows)
-        kept = set()
+        kept, kept_here = set(), set()
         dig["steps"] = []
         if legacy is None:
             legacy = legacy_judgments(conn) if rows else {}
         for row in rows:
             picks = _pick_values(conn, row["id"])
-            verdicts = {pick["track_key"]: effective_judgment(conn, pick["track_key"], legacy=legacy)["verdict"] for pick in picks}
-            kept.update(key for key, verdict in verdicts.items() if verdict == "keep")
+            verdicts = {pick["track_key"]: effective_judgment(conn, pick["track_key"], legacy=legacy) for pick in picks}
+            kept.update(key for key, judgment in verdicts.items() if judgment["verdict"] == "keep")
+            kept_here.update(key for key, judgment in verdicts.items()
+                             if judgment["verdict"] == "keep" and judgment["step_id"] == row["id"])
             dig["steps"].append({**_step_value(conn, row), "current_job_id": row["current_job_id"],
-                                 "counts": {"picks": len(picks), "kept": sum(v == "keep" for v in verdicts.values()),
-                                            "passed": sum(v == "pass" for v in verdicts.values())}})
+                                 "counts": {"picks": len(picks),
+                                            "kept": sum(j["verdict"] == "keep" for j in verdicts.values()),
+                                            "passed": sum(j["verdict"] == "pass" for j in verdicts.values())}})
         dig["kept_count"] = len(kept)
+        dig["kept_here_count"] = len(kept_here)
+        dig["keeps_seen_count"] = len(kept)
         return dig
 
 

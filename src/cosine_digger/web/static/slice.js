@@ -1,5 +1,5 @@
 import {createApi} from './api.js';
-import {createStore, formatRoute} from './state.js';
+import {createStore} from './state.js';
 import {h, text, safeUrl, clampPopover} from './dom.js';
 
 // Every component is wired here before the parallel component waves begin.
@@ -18,6 +18,8 @@ export const registry = Object.freeze([
   ['feeds', 'mountFeeds', 'feeds-region'],
   ['setup', 'mountSetup', 'setup-region'],
   ['connect', 'mountConnect', 'connect-region'],
+  ['digs', 'mountDigs', 'digs-region'],
+  ['keeps', 'mountKeeps', 'keeps-region'],
 ].map(([name, entry, root]) => Object.freeze({
   name, path: '/static/' + name + '.js', stylesheet: '/static/' + name + '.css', entry, root,
   exports: Object.freeze(name === 'stepmap' ? ['mountStepMap', 'drawStep', 'hitStep'] :
@@ -85,7 +87,7 @@ async function buildShell({api = createApi(), clock = browserClock, store = crea
     target.focus();
     target.scrollIntoView({block: 'nearest', behavior: 'auto'});
   });
-  for (const page of ['dig', 'feeds', 'setup']) {
+  for (const page of ['digs', 'keeps', 'feeds', 'setup']) {
     listen(mounts['mode-' + page], 'click', (event) => {
       if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
@@ -141,6 +143,8 @@ async function buildShell({api = createApi(), clock = browserClock, store = crea
         const error = toast.error || toast.type === 'error' || /(?:ERR|FAIL|SRV-LOST)/.test(toast.id || '');
         const content = h('div', {className: 'toast' + (error ? ' toast--err' : '')},
           h('span', {className: 'toast__msg', title: message}, (error ? '! ' : '') + message));
+        if (toast.link?.href) content.append(h('a', {className: 'toast__link', href: toast.link.href},
+          text(toast.link.id, toast.link.params || {})));
         if (toast.undo) content.append(h('button', {type: 'button', className: 'btn btn--small toast-undo',
           'data-action': 'undo', onclick: () => store.actions.undoJudgment().catch(report)}, 'Undo'));
         target.append(content);
@@ -152,6 +156,8 @@ async function buildShell({api = createApi(), clock = browserClock, store = crea
       target.append(other.firstChild);
       syncPause();
     }
+    for (const link of target.querySelectorAll('.toast__link'))
+      link.hidden = s.ui.route.page === 'keeps';
     const announcement = s.ui.announcement;
     if (announcement && announcedSerial !== announcement.serial) {
       announcedSerial = announcement.serial;
@@ -167,6 +173,8 @@ async function buildShell({api = createApi(), clock = browserClock, store = crea
     mounts.feedsRegion.hidden = route.page !== 'feeds';
     mounts.setupRegion.hidden = route.page !== 'setup';
     mounts.connectRegion.hidden = route.page !== 'connect';
+    mounts.digsRegion.hidden = route.page !== 'digs';
+    mounts.keepsRegion.hidden = route.page !== 'keeps';
     mounts.keyStrip.hidden = !dig;
     mounts.viewToggle.hidden = !dig;
     mounts.digRegion.dataset.view = route.view;
@@ -176,12 +184,12 @@ async function buildShell({api = createApi(), clock = browserClock, store = crea
     mounts.slimListRegion.hidden = route.view !== 'map';
     mounts.movesRegion.hidden = !s.ui.menu;
     mounts.sheetRegion.hidden = !s.ui.sheet;
-    for (const page of ['dig', 'feeds', 'setup']) {
+    const activePage = route.page === 'dig' ? 'digs' : route.page;
+    for (const page of ['digs', 'keeps', 'feeds', 'setup']) {
       const link = mounts['mode-' + page];
-      if (route.page === page) link.setAttribute('aria-current', 'page');
+      if (activePage === page) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     }
-    mounts.modeDig.href = formatRoute(s.ui.lastDigRoute || {page: 'dig', view: 'list'});
     for (const view of ['list', 'map']) {
       const button = mounts['view-' + view];
       button.disabled = !inStep;

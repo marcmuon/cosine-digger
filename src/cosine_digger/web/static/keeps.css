@@ -1,0 +1,65 @@
+/* Keeps: a shelf of every track you chose for more of the same. */
+#keeps-region .page__lead.keeps-lede { margin: 0; color: var(--lcd-soft); }
+#keeps-region .keeps-helper { margin: 0; color: var(--muted); font-size: 13px; }
+
+#keeps-region .keeps-meaning {
+  display: flex; gap: 12px; align-items: flex-start; margin: 0; padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--magenta) 46%, var(--line)); border-left: 3px solid var(--magenta);
+  background: linear-gradient(90deg, rgba(63, 23, 48, 0.62), rgba(22, 15, 22, 0.72));
+  color: var(--text); font-size: 13px; line-height: 1.55;
+}
+#keeps-region .keeps-meaning__star { flex: 0 0 auto; color: var(--magenta); font: 18px/1.2 var(--f-body); }
+#keeps-region .keeps-meaning p { margin: 0; }
+#keeps-region .keeps-meaning strong { color: var(--white); font-weight: 700; }
+#keeps-region .keeps-meaning__muted { color: var(--muted); }
+
+#keeps-region .keeps-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 14px; align-items: stretch; min-width: 0;
+}
+#keeps-region .keep-card {
+  display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px;
+  background: var(--panel-2); border: 2px solid; border-color: var(--bevel-out);
+  box-shadow: var(--hard-shadow);
+}
+#keeps-region .keep-card__head { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+#keeps-region .keep-card__star { flex: 0 0 auto; color: var(--amber); font: 18px/1.15 var(--f-body);
+  text-shadow: 0 0 8px rgba(255, 182, 39, 0.55); }
+#keeps-region .keep-card__identity { flex: 1; min-width: 0; }
+#keeps-region .keep-card__artist { display: block; color: var(--cyan); font: 700 10px/1.4 var(--f-ui);
+  letter-spacing: 0.04em; text-transform: uppercase; overflow-wrap: anywhere; }
+#keeps-region .keep-card__title { margin: 2px 0 0; color: var(--white); font: 700 16px/1.35 var(--f-body);
+  overflow-wrap: anywhere; }
+#keeps-region .keep-card__year { flex: 0 0 auto; color: var(--muted); font: 14px/1.35 var(--f-mono); }
+#keeps-region .keep-card__tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+#keeps-region .keep-card__tag { max-width: 100%; padding: 2px 6px; border: 1px solid var(--line);
+  background: #0b0e14; color: var(--muted); font: 10px/1.45 var(--f-ui); letter-spacing: 0.025em;
+  text-transform: uppercase; overflow-wrap: anywhere; }
+#keeps-region .keep-card__tag--more { color: var(--amber); }
+#keeps-region .keep-card__origin { display: inline-block; align-self: flex-start; color: var(--muted);
+  font: 11px/1.45 var(--f-ui); overflow-wrap: anywhere; text-decoration: none; }
+#keeps-region .keep-card__origin--link { color: var(--cyan); text-decoration: underline; text-underline-offset: 2px; }
+#keeps-region .keep-card__origin--link:hover { color: var(--white); }
+#keeps-region .keep-card__origin--legacy { color: var(--muted); }
+#keeps-region .keep-card__signals { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
+#keeps-region .keep-card__signal { max-width: 100%; padding: 2px 5px; border: 1px solid currentColor;
+  font: 10px/1.45 var(--f-ui); letter-spacing: 0.03em; overflow-wrap: anywhere; }
+#keeps-region .keep-card__signal--digs { color: var(--cyan); }
+#keeps-region .keep-card__signal--steps { color: var(--amber); }
+#keeps-region .keep-card__footer { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+  min-height: 36px; margin-top: auto; padding-top: 11px; border-top: 1px solid var(--line); }
+#keeps-region .keep-card__dig {
+  flex: 0 0 auto; width: auto; justify-content: flex-end; margin-inline-start: auto; padding: 4px 0;
+  color: var(--lcd); background: transparent; border-color: transparent; box-shadow: none;
+  font: 700 11px/1.4 var(--f-ui); letter-spacing: 0.03em; text-align: right;
+}
+#keeps-region .keep-card__dig:hover { color: var(--white); background: transparent; text-decoration: underline; text-underline-offset: 3px; }
+#keeps-region .keep-card__dig:active { transform: none; box-shadow: none; }
+#keeps-region .keep-card__dig:disabled { color: var(--muted); opacity: 0.65; }
+#keeps-region :is(.keep-card__dig, .keep-card__origin--link):focus-visible {
+  outline: 3px solid var(--focus); outline-offset: 2px;
+}
+
+@media (max-width: 700px) {
+  #keeps-region .keeps-grid { grid-template-columns: minmax(0, 1fr); }
+}

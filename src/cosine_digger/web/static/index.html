@@ -22,6 +22,8 @@
   <link rel="stylesheet" data-component-style="feeds" data-href="/static/feeds.css">
   <link rel="stylesheet" data-component-style="setup" data-href="/static/setup.css">
   <link rel="stylesheet" data-component-style="connect" data-href="/static/connect.css">
+  <link rel="stylesheet" data-component-style="digs" data-href="/static/digs.css">
+  <link rel="stylesheet" data-component-style="keeps" data-href="/static/keeps.css">
   <script type="module" src="/static/slice.js"></script>
 </head>
 <body class="slice-shell">
@@ -59,7 +61,8 @@
         </div>
         <span class="sr-only" id="view-disabled-reason">Open a dig to switch views</span>
         <nav class="modes" aria-label="Screens">
-          <a class="mode-btn" id="mode-dig" href="#/dig/new" aria-current="page"><span class="mode-btn__led" aria-hidden="true"></span>Dig</a>
+          <a class="mode-btn" id="mode-digs" href="#digs" aria-current="page"><span class="mode-btn__led" aria-hidden="true"></span>Digs</a>
+          <a class="mode-btn" id="mode-keeps" href="#keeps"><span class="mode-btn__led" aria-hidden="true"></span>Keeps</a>
           <a class="mode-btn" id="mode-feeds" href="#feeds"><span class="mode-btn__led" aria-hidden="true"></span>Feeds</a>
           <a class="mode-btn" id="mode-setup" href="#setup"><span class="mode-btn__led" aria-hidden="true"></span>Setup</a>
         </nav>
@@ -72,6 +75,8 @@
       <p id="server-banner" role="status" hidden>Lost the local server. Your dig is saved; reconnecting…</p>
       <section class="view view--scroll" id="new-dig-region" aria-label="New dig"></section>
       <section class="view view--scroll" id="connect-region" aria-label="Connect cosine.club" hidden></section>
+      <section class="view view--scroll library-view" id="digs-region" aria-label="All digs" hidden></section>
+      <section class="view view--scroll library-view" id="keeps-region" aria-label="Keeps" hidden></section>
       <section class="view dig-grid" id="dig-region" aria-label="Dig" data-view="list" hidden>
         <aside id="trail-region" aria-label="Dig trail"></aside>
         <section id="step-region" tabindex="-1" aria-label="Step list"></section>

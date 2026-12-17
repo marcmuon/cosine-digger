@@ -59,7 +59,7 @@ export const strings = Object.freeze({
   "S-SB-STARTING": "Starting…",
   "S-SB-START-ERR": "Couldn't start the dig: {reason}. Your seeds are still here.",
   "S-SB-RECENT": "Recent digs",
-  "S-SB-RECENT-META": "{when} · {s} steps · {k} kept",
+  "S-SB-RECENT-META": "{when} · {s} steps · {k} kept here",
   "S-SB-DAILY": "Today's Daily",
   "S-SB-DAILY-META": "{n} tracks · {Ddd D Mon}",
   "S-SB-DAILY-FEEDS": "See it in Feeds",
@@ -180,17 +180,15 @@ export const strings = Object.freeze({
   "S-ROW-DIVIDER-RUN": "~ {i} so far",
   "S-ROW-GONE-DIVIDER": "Not in this re-run · {c} tracks step {n} had",
   "S-ROW-BTN": "▶ Play · ★ Keep / ★ Kept · ✕ Pass / ✕ Passed · Dig from ▾",
-  "S-TR-META": "{s} steps · {k} kept",
-  "S-TR-SWITCH": "Switch dig",
-  "S-TR-NEW": "+ New dig",
+  "S-TR-META": "{s} steps · {h} kept here · {v} keeps seen",
+  "S-TR-ALL-DIGS": "All digs",
   "S-SET-YT-CHROME-WAIT": "Waiting for macOS: click Allow when it asks to use “Chrome Safe Storage”.",
-  "S-TR-SWITCH-ROW": "{dig name} · {when} · {s} steps · {k} kept",
   "S-TR-ROOT-1": "sounds like it",
   "S-TR-ROOT-N": "sounds like {n} seeds",
   "S-TR-THESE": "{k} keeps",
   "S-TR-STUB": "+ {n} more steps",
   "S-TR-TIP": "{Sentence} · {c} tracks · {k} kept · {p} passed · {HH:MM}",
-  "S-TR-KEPT-H": "Kept in this dig ({k})",
+  "S-TR-KEPT-H": "Keeps seen here ({k})",
   "S-TR-KEPT-ROW": "{Artist - Title} · step {n}",
   "S-TR-KEPT-EMPTY": "Press K while a track plays to keep it",
   "S-TR-LEGEND": "▶ holds the playing track · ~ running",
@@ -245,6 +243,7 @@ export const strings = Object.freeze({
   "S-INS-DISCOGS": "Discogs release ↗",
   "S-INS-SOUNDS": "Dig from ▸",
   "S-INS-SOUNDS-FAR": "Dig one step further ▸",
+  "S-INS-KEEP-HELP": "More like this, in later digs and both feeds.",
   "S-INS-DIG-TIP": "Next step: tracks that sound like {target}",
   "S-INS-DIG-FAR-TIP": "Next step, one step further out (slower): tracks that sound like {target}",
   "S-INS-DIG-T-A": "{name}'s records",
@@ -293,8 +292,9 @@ export const strings = Object.freeze({
   "S-KS-TERR": "V list view · click a step to open it · L sounds like this label · ? all keys",
   "S-KS-MENU": "T L A C choose · Shift goes one step further · Esc close · ? keys",
   "S-KS-IFRAME": "Keys go to YouTube while the video has focus. Click outside the video to get them back.",
-  "S-T-KEPT": "Kept {Artist - Title}. Daily and Weekly look for more like your keeps. Z undoes it.",
-  "S-T-KEPT-WAS": "Kept {Artist - Title} (it was passed). Z undoes it.",
+  "S-T-KEPT": "Kept {Artist - Title}. Digger will look for more like this in later digs and both feeds. Z undoes it.",
+  "S-T-KEPT-WAS": "Kept {Artist - Title} (it was passed). Digger will look for more like this in later digs and both feeds. Z undoes it.",
+  "S-T-SEE-KEEPS": "See all keeps →",
   "S-T-PASSED": "Passed {Artist - Title}. It stays out of your Daily and Weekly. Z undoes it.",
   "S-T-ALREADY-KEPT": "Already kept.",
   "S-T-ALREADY-PASSED": "Already passed.",
@@ -439,8 +439,8 @@ export const strings = Object.freeze({
   "S-ROW-PASS-ON": "✕ Passed",
   "S-ROW-SOUNDS": "Dig from ▾",
   "S-ROW-PLAY-TIP": "Play this track, then the rest of this step (Space)",
-  "S-ROW-KEEP-TIP": "Keep it (K): Daily and Weekly look for more like your keeps",
-  "S-ROW-KEEP-ON-TIP": "Kept. Click again to take it back",
+  "S-ROW-KEEP-TIP": "More like this, in later digs and both feeds. Keep it (K).",
+  "S-ROW-KEEP-ON-TIP": "Kept. Digger will look for more like this in later digs and both feeds. Click again to take it back.",
   "S-ROW-PASS-TIP": "Pass on it (X): it stays out of your Daily and Weekly",
   "S-ROW-PASS-ON-TIP": "Passed. Click again to take it back",
   "S-ROW-DIG-TIP": "Dig from this track (Enter): the next step finds tracks that sound like it, its artist, its label or a credited person",
@@ -518,10 +518,12 @@ export function text(id, params = {}) {
       break;
     }
     case 'S-SB-RECENT-META':
-    case 'S-TR-META':
-    case 'S-TR-SWITCH-ROW':
-      if (!Number(values.k)) template = template.replace(' · {k} kept', '');
+      if (!Number(values.k)) template = template.replace(' · {k} kept here', '');
       if (Number(values.s) === 1) template = template.replace('{s} steps', '1 step');
+      break;
+    case 'S-TR-META':
+      if (Number(values.s) === 1) template = template.replace('{s} steps', '1 step');
+      if (Number(values.v) === 1) template = template.replace('{v} keeps seen', '{v} keep seen');
       break;
     case 'S-TR-TIP':
       if (Number(values.c) === 1) template = template.replace('{c} tracks', '{c} track');

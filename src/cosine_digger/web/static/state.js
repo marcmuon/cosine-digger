@@ -35,6 +35,8 @@ export function parseRoute(hash = '') {
   if (hash === '#feeds' || hash === '#playlists') return {...baseRoute(), page: 'feeds'};
   if (hash === '#setup') return {...baseRoute(), page: 'setup'};
   if (hash === '#connect') return {...baseRoute(), page: 'connect'};
+  if (hash === '#digs' || hash === '#/digs') return {...baseRoute(), page: 'digs'};
+  if (hash === '#keeps' || hash === '#/keeps') return {...baseRoute(), page: 'keeps'};
   const match = /^#\/dig\/([^/?]+)(?:\/step\/([^/?]+))?(?:\?(.*))?$/.exec(hash);
   if (!match || match[1] === 'new') return baseRoute();
   try {
@@ -45,7 +47,7 @@ export function parseRoute(hash = '') {
 }
 
 export function formatRoute(route) {
-  if (['feeds', 'setup', 'connect'].includes(route.page)) return `#${route.page}`;
+  if (['digs', 'keeps', 'feeds', 'setup', 'connect'].includes(route.page)) return `#${route.page}`;
   if (!route.digId || !route.stepId) return '#/dig/new';
   const query = new URLSearchParams();
   if (route.sel) query.set('sel', route.sel);
@@ -110,7 +112,11 @@ function keeps(s, picks) {
 export const selectors = {
   viewedDig(s) {
     const dig = s.digs.byId[s.ui.route.digId];
-    return dig ? {...dig, step_count: (s.steps.byDig[dig.id] || []).length, kept_count: selectors.keepsForDig(s, dig.id).length} : null;
+    if (!dig) return null;
+    const complete = selectors.digPicksLoaded(s, dig.id);
+    const kept = complete ? selectors.keepsForDig(s, dig.id).length : dig.keeps_seen_count ?? dig.kept_count ?? 0;
+    return {...dig, step_count: complete ? (s.steps.byDig[dig.id] || []).length : dig.step_count ?? 0, kept_count: kept,
+      keeps_seen_count: kept, kept_here_count: complete ? selectors.keptHereCount(s, dig.id) : dig.kept_here_count ?? 0};
   },
   viewedStep: (s) => s.steps.byId[s.ui.route.stepId] || null,
   orderedPicks: (s, stepId) => (s.picks.byStep[stepId] || []).map((id) => s.picks.byId[id]),
@@ -144,6 +150,19 @@ export const selectors = {
   },
   keepsForStep: (s, id) => keeps(s, selectors.orderedPicks(s, id)),
   keepsForDig: (s, id) => keeps(s, (s.steps.byDig[id] || []).flatMap((step) => selectors.orderedPicks(s, step))),
+  digPicksLoaded(s, id) {
+    const dig = s.digs.byId[id], stepIds = s.steps.byDig[id];
+    return !!dig && Array.isArray(stepIds) && stepIds.length >= (dig.step_count || 0) &&
+      stepIds.every((stepId) => Array.isArray(s.picks.byStep[stepId]));
+  },
+  keptHereCount(s, id) {
+    const stepIds = new Set(s.steps.byDig[id] || []), keys = new Set();
+    for (const stepId of stepIds) for (const pick of selectors.orderedPicks(s, stepId)) {
+      const judgment = effective(s, pick.track_key);
+      if (judgment.verdict === 'keep' && stepIds.has(judgment.step_id)) keys.add(pick.track_key);
+    }
+    return keys.size;
+  },
   isPicksComplete(s, stepId) {
     const step = s.steps.byId[stepId];
     return !!step && (!!step.picks_done_at || terminal(s.steps.jobs[step.current_job_id]?.state || step.status));
@@ -277,6 +296,8 @@ function initialState() {
       // until a read succeeds. doctorAsked/keyCheckedAt order Health's check and the key's own.
       // digExports: each dig's latest send to YouTube Music this session (a legacy job).
       openReason: 'initial', settings: null, keyDoubt: null, feeds: {}, digExports: {},
+      library: {digs: {status: 'idle', items: [], error: null},
+        keeps: {status: 'idle', items: [], error: null}},
       setup: {health: null, doctor: null, login: null, scan: null, doctorAsked: 0, keyCheckedAt: 0},
       enrichment: null, reducedMotion: false}};
 }
@@ -298,7 +319,7 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
   let state = freeze(initialState()), destroyed = false, intentNumber = 0, userIntent = 0, announcementNumber = 0;
   let settingsRevision = -Infinity, keyEvents = 0;  // the server's settings revision shown; Health and key checks in order
   let searchTimer = null, searchResolve = null, persistTimer = null, lastPersist = -Infinity, refusalTimer = null, lastPlayingAt = null;
-  let rerunTimer = null;
+  let rerunTimer = null, digsLibraryRequest = 0, keepsLibraryRequest = 0;
   let rootPending = null, undoPending = Promise.resolve(), reconnecting = null, hydrated = false;
   const listeners = new Set(), follows = new Map(), judgmentChains = new Map(), completedJobs = new Set(), operationKeys = new Map();
   const acceptedOperations = new Map();
@@ -496,6 +517,8 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
           follows.get(jobId)?.close?.(); follows.delete(jobId);
           const stepId = state.steps.jobs[jobId]?.step_id;
           if (stepId) loadStep(stepId).catch(() => {});
+          if (stepId && state.ui.route.page === 'keeps')
+            actions.loadKeepsLibrary({silent: true}).catch(() => {});
         }
       },
       onDisconnect: (error) => {
@@ -587,7 +610,16 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
     const intent = token ?? ++userIntent;
     const generation = state.ui.routeGeneration + 1;
     commit((draft) => { draft.ui.routeGeneration = generation; }, ['ui.routeGeneration']);
-    let {target, notice} = await resolveRoute(route, reason);
+    let resolved;
+    try {
+      resolved = await resolveRoute(route, reason);
+    } catch (error) {
+      if (destroyed || intent !== userIntent || generation !== state.ui.routeGeneration) return;
+      historyRoute(state.ui.route, 'replace');
+      actions.showToast(null, {}, {message: error.message, error: true});
+      throw error;
+    }
+    let {target, notice} = resolved;
     if (destroyed || intent !== userIntent || generation !== state.ui.routeGeneration) return;
     // A4: with no usable cosine.club key and no saved digs, Start a dig is the key screen.
     if (target.page === 'dig' && !target.digId && selectors.keyGate(state)) target = {...baseRoute(), page: 'connect'};
@@ -614,6 +646,8 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
     historyRoute(target, notice && method === 'none' ? 'replace' : method);
     if (target.page === 'feeds') await actions.loadFeeds();
     if (target.page === 'setup') await actions.loadSetup();
+    if (target.page === 'digs') await actions.loadDigsLibrary();
+    if (target.page === 'keeps') await actions.loadKeepsLibrary();
     return target;
   }
   async function submit(path, body, {root = false} = {}) {
@@ -676,6 +710,11 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
     if (result.revision < (draft.judgments.revisions[result.track_key] || 0)) return;
     draft.judgments.byTrack[result.track_key] = copy(result.effective);
     draft.judgments.revisions[result.track_key] = result.revision;
+  }
+  async function refreshLibraryAfterJudgment() {
+    const refreshes = [actions.loadDigsLibrary({silent: true})];
+    if (state.ui.route.page === 'keeps') refreshes.push(actions.loadKeepsLibrary({silent: true}));
+    await Promise.all(refreshes).catch(() => {});
   }
   function legacyJob(jobId, update) {
     follows.get(jobId)?.close?.(); follows.delete(jobId);
@@ -1203,11 +1242,16 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
             if (result.change_id) draft.judgments.undo.push({trackKey, stepId, changeId: result.change_id, before: copy(previous), verdict: desired});
             const pick = Object.values(draft.picks.byId).find((item) => item.track_key === trackKey);
             if (desired) toast(draft, desired === 'keep' ? previous.verdict === 'pass' ? 'S-T-KEPT-WAS' : 'S-T-KEPT' : 'S-T-PASSED',
-              {'Artist - Title': pick ? nameOf(pick) : trackKey}, {undo: true});
+              {'Artist - Title': pick ? nameOf(pick) : trackKey},
+              {undo: true, ...(desired === 'keep' ? {link: {href: '#keeps', id: 'S-T-SEE-KEEPS'}} : {})});
           }, ['judgments', 'ui']);
+          await refreshLibraryAfterJudgment();
           return result;
         } catch (error) {
-          if (error.status === 409) await loadStep(stepId).catch(() => {});
+          if (error.status === 409) {
+            await loadStep(stepId).catch(() => {});
+            await refreshLibraryAfterJudgment();
+          }
           commit((draft) => {
             if (draft.judgments.pending[trackKey]?.id === serial) delete draft.judgments.pending[trackKey];
             toast(draft, error.status === 409 ? null : 'S-T-JUDGE-ERR', {reason: error.message, 'keep | pass': verdict},
@@ -1232,9 +1276,13 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
               const pick = Object.values(draft.picks.byId).find((item) => item.track_key === change.trackKey);
               toast(draft, change.verdict === 'pass' ? 'S-T-UNDO-PASS' : 'S-T-UNDO-KEEP', {'Artist - Title': pick ? nameOf(pick) : change.trackKey});
             }, ['judgments', 'ui']);
+            await refreshLibraryAfterJudgment();
             return result;
           } catch (error) {
-            if (error.status === 409) await loadStep(change.stepId).catch(() => {});
+            if (error.status === 409) {
+              await loadStep(change.stepId).catch(() => {});
+              await refreshLibraryAfterJudgment();
+            }
             actions.showToast(null, {}, {message: error.message}); return null;
           }
         });
@@ -1361,7 +1409,8 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
     toggleSheet() { commit((draft) => { draft.ui.sheet = !draft.ui.sheet; }); },
     async setServer(status) {
       const value = status === true || ['up', 'ok', 'connected'].includes(status) ? 'up' : status === 'connecting' ? 'connecting' : 'down';
-      if (value !== 'up' || state.ui.server === 'up') { commit((draft) => { draft.ui.server = value; }); return; }
+      if (state.ui.server === value) return;
+      if (value !== 'up') { commit((draft) => { draft.ui.server = value; }); return; }
       if (reconnecting) return reconnecting;
       reconnecting = (async () => {
         try {
@@ -1381,6 +1430,47 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
       const feeds = await request('GET', '/api/playlists');
       commit((draft) => { for (const [kind, feed] of Object.entries(feeds)) draft.ui.feeds[kind] = {...draft.ui.feeds[kind], ...copy(feed)}; });
       return feeds;
+    },
+    async loadDigsLibrary({silent = false} = {}) {
+      const sequence = ++digsLibraryRequest;
+      if (!silent) commit((draft) => { draft.ui.library.digs = {status: 'loading', items: [], error: null}; }, ['ui.library.digs']);
+      try {
+        const result = await request('GET', '/api/library/digs');
+        if (sequence !== digsLibraryRequest) return result;
+        commit((draft) => {
+          const digs = result.digs || [];
+          draft.ui.library.digs = {status: 'ready', items: digs, error: null};
+          for (const summary of digs) {
+            const current = draft.digs.byId[summary.id];
+            if (!current) continue;
+            draft.digs.byId[summary.id] = {...current,
+              kept_count: summary.keeps_seen_count ?? summary.kept_count ?? current.kept_count ?? 0,
+              kept_here_count: summary.kept_here_count ?? current.kept_here_count ?? 0,
+              keeps_seen_count: summary.keeps_seen_count ?? current.keeps_seen_count ?? 0};
+          }
+        }, ['ui.library.digs', 'digs.byId']);
+        return result;
+      } catch (error) {
+        if (sequence !== digsLibraryRequest) return null;
+        if (!silent || state.ui.library.digs.status !== 'ready')
+          commit((draft) => { draft.ui.library.digs = {status: 'error', items: [], error: error.message}; }, ['ui.library.digs']);
+        throw error;
+      }
+    },
+    async loadKeepsLibrary({silent = false} = {}) {
+      const sequence = ++keepsLibraryRequest;
+      if (!silent) commit((draft) => { draft.ui.library.keeps = {status: 'loading', items: [], error: null}; }, ['ui.library.keeps']);
+      try {
+        const result = await request('GET', '/api/library/keeps');
+        if (sequence !== keepsLibraryRequest) return result;
+        commit((draft) => { draft.ui.library.keeps = {status: 'ready', items: result.keeps || [], error: null}; }, ['ui.library.keeps']);
+        return result;
+      } catch (error) {
+        if (sequence !== keepsLibraryRequest) return null;
+        if (!silent || state.ui.library.keeps.status !== 'ready')
+          commit((draft) => { draft.ui.library.keeps = {status: 'error', items: [], error: error.message}; }, ['ui.library.keeps']);
+        throw error;
+      }
     },
     async runFeed(kind, {dryRun = false} = {}) {
       if (!mutable() || !['daily', 'weekly'].includes(kind)) return;

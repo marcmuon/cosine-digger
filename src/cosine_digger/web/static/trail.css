@@ -15,7 +15,7 @@
 #trail-region .trail-scroll { flex: 1; min-height: 0; overflow: auto; padding: 6px; scroll-padding: 6px; }
 #trail-region .trail-heading { display: flex; align-items: center; gap: 6px; }
 #trail-region .trail-name { flex: 1; min-width: 0; margin: 0; color: var(--white); font: 0.875rem var(--f-ui); text-transform: uppercase; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#trail-region .trail-switch { flex: 0 0 36px; min-width: 36px; min-height: 36px; padding: 0; }
+#trail-region .trail-all-digs { flex: 0 0 auto; min-height: 32px; padding: 4px 7px; font-size: 0.75rem; }
 #trail-region .trail-meta { margin: 2px 0 12px; color: var(--muted); font-size: 0.8125rem; }
 /* Sent: Open fills the row and Update sits under it, beside what the last send did. */
 #trail-region .trail-yt { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; margin: -4px 0 14px; }
@@ -46,10 +46,10 @@
   text-decoration: none;
   cursor: pointer;
 }
-#trail-region .trail-row:hover, #trail-region .trail-kept-row:hover, #trail-region .trail-switcher-row:hover { background: var(--panel-2); }
+#trail-region .trail-row:hover, #trail-region .trail-kept-row:hover { background: var(--panel-2); }
 #trail-region .trail-row[aria-current="true"] { background: var(--panel-3); }
 #trail-region .trail-row[aria-current="true"]::before { content: ''; position: absolute; left: 0; top: 0; bottom: 0; width: 4px; background: var(--mark-selected); }
-#trail-region :is(.trail-row, .trail-kept-row, .trail-kept-toggle, .trail-switcher-row):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+#trail-region :is(.trail-row, .trail-kept-row, .trail-kept-toggle, .trail-all-digs):focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
 #trail-region .trail-number { flex-shrink: 0; font: 1.25rem var(--f-lcd); color: var(--amber); }
 #trail-region .trail-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #trail-region :is(.trail-kind, .trail-further, .trail-markers, .trail-changed) { flex-shrink: 0; font-size: 0.75rem; }
@@ -75,8 +75,6 @@
 #trail-region .trail-kept-detail { display: block; color: var(--muted); font-size: 0.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #trail-region .trail-kept-empty { margin: 4px; color: var(--muted); font-size: 0.8125rem; }
 #trail-region .trail-legend { flex-shrink: 0; margin: 0; padding: 8px 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.75rem; }
-#trail-region .trail-switcher { position: absolute; z-index: 1; top: 48px; left: 6px; right: 6px; max-height: calc(100% - 60px); padding: 6px; overflow: auto; scroll-padding: 6px; background: var(--panel-2); border: 2px solid; border-color: var(--bevel-out); box-shadow: var(--hard-shadow); }
-#trail-region .trail-switcher-row { display: block; min-height: 36px; padding: 8px 4px; color: var(--text); font-size: 0.8125rem; overflow-wrap: anywhere; text-decoration: none; }
 #trail-region .trail-rail-marker { display: none; }
 #trail-region[data-rail="true"] .trail-panel { width: 56px; transition: width 120ms ease-out; }
 #trail-region[data-rail="true"][data-expanded="true"] { z-index: 2; }

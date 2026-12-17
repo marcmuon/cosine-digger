@@ -1056,11 +1056,17 @@ def shell_group(page, directory, report):
           [page.evaluate("history.length"), page.evaluate("JSON.stringify({queue:shell.store.getState().player.queue,selection:shell.store.getState().ui.selectionByStep})")])
     check(report, "shell", "territory slim list width", True, geometry(page)["slim-list-region"]["width"] >= 240)
     page.locator("#view-list").click()
-    for mode in ("feeds", "setup", "dig"):
+    original = page.evaluate("() => ({dig_id: shell.store.getState().ui.route.digId, step_id: shell.store.getState().ui.route.stepId})")
+    for mode in ("feeds", "setup", "keeps", "digs"):
         page.locator("#mode-" + mode).click()
         page.wait_for_function("mode => shell.store.getState().ui.route.page === mode", arg=mode)
         check(report, "shell", "persistent reservation on " + mode, True,
               page.evaluate("reservedPlayer === document.getElementById('player')"))
+    page.locator("#digs-region .library-new").click()
+    page.wait_for_function("store.getState().ui.route.page === 'dig' && !store.getState().ui.route.stepId")
+    check(report, "shell", "+ New dig opens the composer", True,
+          page.evaluate("document.getElementById('new-dig-region').hidden === false"))
+    open_step(page, original)
     check(report, "shell", "obsolete faceplate widgets removed", 0,
           page.locator("#hud,.lcd__lights,.marquee,#lcd-clock,#lcd-daily,#lcd-weekly").count())
     page.set_viewport_size({"width": 1000, "height": 900})
@@ -1171,9 +1177,7 @@ def overlay_checks(page,directory,report):
         if width==1100:
             page.wait_for_function("store.getState().ui.trailRail")
             probe('expanded-rail','#trail-region .trail-panel')
-        page.get_by_role('button',name='Switch dig',exact=True).click()
-        probe('switcher','#trail-switcher')
-        page.keyboard.press('Escape')
+            page.keyboard.press('Escape')
         page.evaluate("store.actions.showToast('S-T-ROOT')")
         probe('toast','#toast-region .toast')
         canvas=page.locator('#stepmap-canvas')
@@ -1215,7 +1219,7 @@ def player_group(page, server, directory, report):
     check(report,group,"next advances suffix",source[7]["id"],player(page)["current"]["pickId"])
     iframe=page.evaluate("window.originalFrame=document.getElementById('player');true")
     before=player(page)["queue"]
-    for mode in ("feeds","setup","dig"):
+    for mode in ("feeds","setup","keeps","digs"):
         page.locator("#mode-"+mode).click()
         page.wait_for_function("mode=>store.getState().ui.route.page===mode",arg=mode)
         check(report,group,"single playing frame on "+mode,[iframe,before,1],
@@ -1503,13 +1507,18 @@ def trail_group(page,server,directory,report):
     page.locator(".trail-kept-row").first.click()
     check(report,group,"kept navigation uses track token",True,page.evaluate("store.getState().ui.route.sel.startsWith('track:')"))
     screenshot(page,directory,report,"SS40-1440",group=group)
-    start_fixture(page,server,"seed-b")
+    switched=start_fixture(page,server,"seed-b")
     check(report,group,"other dig names playing source and no local playing marker",[True,0],
           ["from " in page.locator("#lcd-from").inner_text(),page.locator(".trail-playing:not([hidden])").count()])
-    page.get_by_role("button",name="Switch dig",exact=True).click()
-    check(report,group,"switcher new dig plus recent entries",True,"+ New dig" in page.locator("#trail-switcher").inner_text() and page.locator(".trail-switcher-row").count()>=2)
+    page.locator("#trail-region .trail-all-digs").click()
+    page.wait_for_function("store.getState().ui.route.page === 'digs'")
+    page.locator("#digs-region .digs-row").first.wait_for()
+    check(report,group,"all digs shows the new dig and recent entries",True,
+          page.locator("#digs-region .library-new").text_content().strip() == "+ New dig"
+          and page.locator("#digs-region .digs-row").count()>=2)
     screenshot(page,directory,report,"SS41-1440",group=group)
-    page.keyboard.press("Escape")
+    page.locator(f'#digs-region .digs-row[data-dig-id="{switched["dig_id"]}"]').click()
+    page.wait_for_function("id => store.getState().ui.route.digId === id && store.getState().ui.route.stepId", arg=switched["dig_id"])
     page.locator("#step-region").focus()
     page.keyboard.press("g")
     page.wait_for_function("id=>store.getState().ui.route.stepId===id",arg=root["step_id"])
@@ -1517,7 +1526,7 @@ def trail_group(page,server,directory,report):
           [page.evaluate("store.getState().ui.route.sel"),player(page)["queue"]])
     check(report,group,"frozen original after returns and live overlays",snapshot_hash(original),snapshot_hash(snapshot(page,root)))
     # Only the deliberate new dig above created a step.
-    check(report,group,"return/also-in/kept/switcher never start moves",count_before+1,record_db(report,group,server.db,"SELECT COUNT(*) FROM steps")[0][0])
+    check(report,group,"return/also-in/kept/all digs never start moves",count_before+1,record_db(report,group,server.db,"SELECT COUNT(*) FROM steps")[0][0])
     screenshot(page,directory,report,"SS20-1440",group=group)
     page.reload()
     boot(page,stub=True)
@@ -1732,14 +1741,16 @@ def map_group(page,server,directory,report):
         selected=page.evaluate("selectors.selectedPoint(store.getState())")
         check(report,group,"hub selection through store "+hub["kind"],[hub["kind"],hub["hub_key"],None],
               [selected["kind"],selected["point_id"],selected["source_rank"]])
-    # Origin uses its store identity, allowing FX9's canonical origin token.
-    box=canvas.bounding_box()
-    import math
-    angle=math.pi/len(original["snapshot"]["step"]["origins"])
-    canvas.click(position={"x":box["width"]/2+18*math.sin(angle),"y":box["height"]/2-18*math.cos(angle)})
-    selected=page.evaluate("selectors.selectedPoint(store.getState())")
-    check(report,group,"origin provenance survives URL-token amendment",["track",original["snapshot"]["step"]["origins"][0]["point_id"],None],
-          [selected["kind"],selected["point_id"],selected["source_rank"]])
+    # All fixture picks share the first seed's sector and can land on its
+    # pixel. The second of three stars sits directly below the map centre.
+    box = canvas.bounding_box()
+    origin = original["snapshot"]["step"]["origins"][1]["point_id"]
+    canvas.click(position={"x": box["width"] / 2, "y": box["height"] / 2 + 18})
+    selected = page.evaluate("selectors.selectedPoint(store.getState())")
+    token = page.evaluate("new URLSearchParams(location.hash.split('?')[1]).get('sel')")
+    check(report, group, "origin provenance survives URL-token amendment",
+          ["track", origin, None, "origin:" + origin],
+          [selected["kind"], selected["point_id"], selected["source_rank"], token])
     check(report,group,"content clicks and doubleclick never create moves",count,record_db(report,group,server.db,"SELECT COUNT(*) FROM steps")[0][0])
     page.mouse.move(0,0)
     select_pick(page,source[8])
@@ -2115,8 +2126,10 @@ def setup_group(page,server,directory,report):
     check(report,group,"enrichment gate entered",True,server.control("entered","enrichment"))
     page.wait_for_function("store.getState().ui.enrichment?.state==='running'")
     first=page.evaluate("store.getState().ui.enrichment.id")
-    page.locator("#mode-dig").click()
+    page.locator("#mode-keeps").click()
+    page.wait_for_function("store.getState().ui.route.page === 'keeps'")
     page.locator("#mode-setup").click()
+    page.wait_for_function("store.getState().ui.route.page === 'setup'")
     page.reload()
     boot(page,stub=True)
     page.wait_for_function("store.getState().ui.enrichment?.state==='running'")

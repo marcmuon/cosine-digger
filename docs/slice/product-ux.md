@@ -30,7 +30,7 @@ The repo's product-UX order was run over the slice as a completeness check, not 
 
 | music-digging-ux principle | Where this spec meets it |
 |---|---|
-| The dig is the core object | §3.1 opens on your last dig or the seed box; the trail, dig switcher and kept list (§3.2); digs saved and reopened (§5.5) |
+| The dig is the core object | §3.1 opens on your last dig or the seed box; the trail and kept list (§3.2); All digs and Keeps (§3.11); digs saved and reopened (§5.5) |
 | ★ Persistent playback | The faceplate is the player and never unmounts (§2.3, §5.2) |
 | ★ Connection semantics, no unexplained picks | Header sentence (§3.3), why lines, "Why it's here" kept apart from "Facts" (§3.5), hubs only from Discogs facts (§7), never "released on" (§8.3) |
 | ★ Cheap branching | One key per move (T L A C, M); several moves at once; a finishing step never takes the view (§5.4, §5.7) |
@@ -176,7 +176,7 @@ Seek and previous or next are disabled (`aria-disabled`, 50% opacity, never colo
 **Right block** (280 px column, three rows, gap 8 px):
 1. Spectrum: the existing canvas, widened to 280 × 56 and `aria-hidden="true"`. It's decorative: it animates only while the player state is `playing`, and holds flat bars otherwise. With reduced motion it shows a static bar pattern while playing (D30).
 2. List/Map toggle: two segmented buttons "List" and "Map" with `aria-pressed`, uppercase `--f-ui`, styled like `.mode-btn` (pressed = inset bevel, `--lcd` text, LED lit). It's shown on the Dig page only. On the new-dig screen it's visible but disabled with the title `S-LISTMAP-OFF` (D29, as frame F1 shows it).
-3. Modes: "Dig", "Feeds", "Setup" as `.mode-btn` links with LED and `aria-current="page"`. Dig goes to the last Dig route you had (dig, step, selection, view), or to the new-dig screen if none (D31).
+3. Modes: "Digs", "Keeps", "Feeds", "Setup" as `.mode-btn` links with LED and `aria-current="page"`. Digs goes to `#digs`; Keeps goes to `#keeps` (D31).
 
 ### 2.4 Stage per width
 
@@ -189,7 +189,7 @@ Seek and previous or next are disabled (`aria-disabled`, 50% opacity, never colo
 
 Territory view (V): the centre becomes the canvas; the right column keeps its width (360, 320 or 300, so always at least 240) and holds the slim list in the map's slot (same height) with the inspector below. The inspector doesn't move between views.
 
-Feeds and Setup use the full stage as one scrolling page (`.view--scroll`), unchanged in structure.
+Feeds and Setup use the full stage as one scrolling page (`.view--scroll`), unchanged in structure. All digs and Keeps use the same full-stage scrolling container.
 
 ### 2.5 Key strip and toasts
 
@@ -199,17 +199,17 @@ When the video iframe has focus (window blur with `document.activeElement` = the
 
 **Toasts on the Dig page** render inside the key strip line, replacing the hints on the left for the toast's life; "? keys" stays (D27). A toast lasts 5 s, or 8 s if it has an Undo button, and pauses while hovered or focused. Because the strip is part of the layout, a toast never covers the focus ring, a row or the player. Error toasts use a 2 px `--st-error` left border and a "!" glyph; others use `--lcd-soft`. Every toast is also announced in `#announcer` (`aria-live="polite"`).
 
-**Toasts on Feeds and Setup** keep today's floating `.toasts` tray, bottom centre. Those pages set `scroll-padding-bottom: 96px` so a focused control scrolls clear of the tray.
+**Toasts on Feeds, Setup, All digs and Keeps** keep today's floating `.toasts` tray, bottom centre. Those pages set `scroll-padding-bottom: 96px` so a focused control scrolls clear of the tray.
 
 ### 2.6 Overlay rules
 
-Overlays open inside the stage only and never extend over the faceplate or the key strip. They clamp to the stage rectangle, flipping above their anchor when there's no room below: the move menu, pickers, the dig switcher, the ? sheet, map tooltips, the expanded rail, seed results. A rail overlay closes before focus can land under it. No overlay intersects the iframe rectangle (criterion 8).
+Overlays open inside the stage only and never extend over the faceplate or the key strip. They clamp to the stage rectangle, flipping above their anchor when there's no room below: the move menu, pickers, the ? sheet, map tooltips, the expanded rail, seed results. A rail overlay closes before focus can land under it. No overlay intersects the iframe rectangle (criterion 8).
 
 ---
 
 ## 3. Screens
 
-Routes: `#/dig/new`, `#/dig/{dig}/step/{step}?sel={point}&view=list|map`, `#feeds`, `#setup`. `sel` is `track:{key}`, `label:{id}`, `person:{id}`, `origin`, or absent; values are URL-encoded. Old hashes redirect: `#map` → the opening route below, `#playlists` → `#feeds`.
+Routes: `#/dig/new`, `#/dig/{dig}/step/{step}?sel={point}&view=list|map`, `#digs`, `#keeps`, `#feeds`, `#setup`. `#digs` and `#keeps` are accepted as their long forms too. `sel` is `track:{key}`, `label:{id}`, `person:{id}`, `origin`, or absent; values are URL-encoded. Old hashes redirect: `#map` → the opening route below, `#playlists` → `#feeds`.
 
 **Opening route** (no hash): your last viewed dig and step if any dig exists, otherwise `#/dig/new` (D9).
 
@@ -257,8 +257,8 @@ Hints are one line under the box, `--muted`, cleared by the next keystroke. Clic
 
 Panel `--panel`, `--bevel-in`, scrolls on its own. Top to bottom:
 
-1. **Dig header:** the dig name (`--f-ui` 0.875rem, uppercase, `--white`, ellipsis) with a "▾" switcher button (accessible name `S-TR-SWITCH`). Under it: `S-TR-META` (`--muted`).
-   - The switcher opens a menu: `S-TR-NEW` (to `#/dig/new`), then up to 10 recent digs as `S-TR-SWITCH-ROW`. Picking one opens that dig's last viewed step.
+1. **Dig header:** the dig name (`--f-ui` 0.875rem, uppercase, `--white`, ellipsis) and a normal `All digs` link (`S-TR-ALL-DIGS`, to `#digs`) in place of the old switcher button. Under it: `S-TR-META` (`--muted`) reads `{s} steps · {h} kept here · {v} keeps seen`.
+   - There is no switcher menu. The Digs and Keeps tabs, and the recent-dig rows on the new-dig screen, cover that job.
 2. **Tree** (`role="tree"`, one tab stop, roving focus): rows for the path to the viewed step expanded, other branches collapsed to stubs (R4).
    - **Step row** (36 px), left to right:
      - a 4 px left bar (viewing only)
@@ -271,8 +271,8 @@ Panel `--panel`, `--bevel-in`, scrolls on its own. Top to bottom:
    - **Marker cluster** order: ▶ (holds the playing track), then the judgment counts "★{k} ✕{p}" (omitted at 0), then the status: "~ {i}/{n}" running, "{count}" done, "! failed", "‖ stopped". "changed" follows the name as a tag on re-run steps.
    - **Stub row:** `S-TR-STUB` under the parent where a hidden branch leaves the path. Click or Enter expands that branch. Expanded stubs stay expanded until reload (D25).
    - Hovering a step row shows the tooltip `S-TR-TIP`.
-3. **Kept in this dig** (D10): a disclosure button `S-TR-KEPT-H` (collapsed by default, state remembered per dig in local storage).
-   - Expanded, it lists this dig's keeps, newest first, as `S-TR-KEPT-ROW` links.
+3. **Keeps seen here** (D10): a disclosure button `S-TR-KEPT-H` (`Keeps seen here ({k})`, collapsed by default, state remembered per dig in local storage).
+   - Expanded, it lists every effectively kept track that appears in this dig's steps, newest first, as `S-TR-KEPT-ROW` links. Legacy saves appear here but never count as kept here.
    - Clicking one opens that step with the track selected. It's navigation, never a move.
    - With no keeps: `S-TR-KEPT-EMPTY` (`--muted`).
 4. **Legend** pinned at the bottom: `S-TR-LEGEND` (`--muted`, 0.75rem).
@@ -436,7 +436,7 @@ Replaces Playlists. Page title `S-FEEDS-TITLE`, lede `S-FEEDS-LEDE`.
 
 Directly under the page head, a small LCD panel (the existing `.lcd` style) holds the clock and next runs, moved from the faceplate: `S-FEEDS-CLOCK` (the large clock, `--f-lcd`), and `S-FEEDS-NEXT-DAILY` and `S-FEEDS-NEXT-WEEKLY` in the `.lcd__readout` style.
 
-The Daily and Weekly cards are unchanged: size, next run, last run with badge, "▶ Open in YT Music", "Run now", "Dry run", log, result. The "Recent digs" panel is removed: the dig switcher and the new-dig screen hold recent digs. No key strip.
+The Daily and Weekly cards are unchanged: size, next run, last run with badge, "▶ Open in YT Music", "Run now", "Dry run", log, result. The "Recent digs" panel is removed: the All digs page and the new-dig screen hold recent digs. No key strip.
 
 ### 3.10 Setup (`#setup`)
 
@@ -449,6 +449,26 @@ Unchanged panels: Keys, Schedule, YouTube Music, Health. The Library section gai
    - The job uses the existing jobs and SSE path, survives page changes, and resumes where it stopped.
 
 A new **About** panel (`.panel`, title `S-ABOUT-TITLE`) goes last in the right column, after Health. It holds `S-ABOUT-START` (or `S-ABOUT-SERVE` when `/api/health` says the Digger was started with `serve`, Docker included; the paths come from `/api/settings` `data`), `S-ABOUT-2` (with two links) and `S-ABOUT-3`. The links are "YouTube Terms of Service" → `https://www.youtube.com/t/terms` and "Google Privacy Policy" → `https://policies.google.com/privacy`, opening in a new tab with `rel="noopener"`.
+
+### 3.11 Library pages (`#digs`, `#keeps`)
+
+Both are full-stage scrolling pages with the eyebrow `Library / digs` or `Library / keeps`, a title and count pill, search, and sort. They load `GET /api/library/digs` and `GET /api/library/keeps`. The header's Digs and Keeps links are normal hash links; the pages do not depend on the last-opened dig. All dynamic names, counts, metadata and queries are rendered as text, never as HTML.
+
+**All digs (`#digs`)** — title `All digs`, with a count of every dig. Search matches the dig name; sort is Newest first, Oldest first, Most steps, Most kept here or Most keeps seen. `+ New dig` is a normal link to `#/dig/new`.
+
+- With digs, the Continue card opens the newest dig that has a step, at its last step; it is hidden while a search is active. It reads `{s} steps · {h} kept here · {v} keeps seen · step {n}`.
+- The ledger columns are Dig, Started, Steps, Kept here, Keeps seen. A row with at least one step is a link to the last step; a dig with none is inert and says `This dig has no steps yet.` on hover.
+- The legend defines the two counts and their legacy rule: "Kept here = you chose Keep in this dig. Keeps seen = a kept track that appears in its steps, wherever you chose it. Legacy saves count as seen, not kept here."
+- With no digs: `No digs yet.` and a `Start a dig →` link. A search with no matches says `No digs match “{query}”.` and offers `Clear search`.
+
+**Keeps (`#keeps`)** — title `Keeps`, the lead `More like this, in later digs and both feeds.`, and the helper `Every keep, where you kept it, and what it changes.` Search matches artist, title, year, styles, origin and recurrence dig names; sort is Newest kept, Oldest kept, Artist A–Z or Most seen.
+
+- Each card shows the artist, title, year, up to four style chips (then `+N`), its origin, optional signals, and `Dig from this keep →`.
+- The origin is `Kept in {dig} · step {n}` linking to that step, or `Kept previously` for a legacy save. The signals are `SEEN IN {n} DIGS` and `{n} STEPS IN {DIG}`; each appears only when it says something beyond the origin (seen in more than one dig, more than one step in that dig).
+- `Dig from this keep →` opens `#/dig/new` with that track as the only seed chip. It is disabled while the transition is pending.
+- With no keeps: `Nothing kept yet.`; "Press K on a track you want to hear more like, then come back. You can also dig from any single track on a step."; then `Browse digs →` (to `#digs`) and `Start a dig →` (to `#/dig/new`). A search with no matches says `No keeps match “{query}”.` and offers `Clear search`.
+
+Both counts are current effective judgments, not historical totals. A GUI judgment wins over a legacy save. A legacy save with no GUI row counts only unless `judgment_controls.suppress_legacy` suppresses it. Legacy passes never count. `Kept here` requires the effective decision's `step_id` to belong to this dig; `Keeps seen` is distinct by track across every step of the dig. A legacy save can therefore be seen on Keeps and in `Keeps seen`, but is never `Kept here`. While either library page is open, a successful keep, pass or undo silently refreshes that page without clearing its current cards or ledger; a failed refresh leaves the last good view.
 
 ---
 
@@ -473,7 +493,7 @@ Every status pairs colour with a glyph or text. Hover never changes data. "Bar" 
 | Changed (re-run) | tag "changed" | `--st-info`, 1 px outline |
 | One step further | "»" | `--muted` |
 
-### 4.2 Trail stub, kept list, switcher
+### 4.2 Trail stub, kept list, All digs
 
 | Element | State | Glyph or text | Token(s) |
 |---|---|---|---|
@@ -481,7 +501,7 @@ Every status pairs colour with a glyph or text. Hover never changes data. "Bar" 
 | Kept list toggle | collapsed / expanded | "▸" / "▾" + `S-TR-KEPT-H` | `--text` |
 | Kept list | empty | `S-TR-KEPT-EMPTY` | `--muted` |
 | Kept row | default / hover | "★" + `S-TR-KEPT-ROW` | ★ `--mark-kept`; hover `--panel-2` |
-| Switcher | open | menu with `S-TR-NEW` first | `--panel-2`, `--hard-shadow` |
+| All digs link | default | `S-TR-ALL-DIGS` | `--text` |
 
 ### 4.3 List row
 
@@ -623,7 +643,7 @@ Every status pairs colour with a glyph or text. Hover never changes data. "Bar" 
 | Z or Cmd+Z | — | Undoes the last judgment change in this page session; repeated presses walk back further. Restores the previous state (none, keep or pass). `S-T-UNDO-*`; nothing left: `S-T-NOUNDO` |
 | K or X with no target | — | `S-T-NOTARGET-K` / `S-T-NOTARGET-X` |
 
-- Each judgment shows a toast (`S-T-KEPT`, `S-T-PASSED`) with "Undo" (same as Z), and announces itself.
+- Each judgment shows a toast (`S-T-KEPT`, `S-T-PASSED`) with "Undo" (same as Z), and announces itself. Only the keep toast (`S-T-KEPT` or `S-T-KEPT-WAS`) also has the `See all keeps →` link (`S-T-SEE-KEEPS`) to `#keeps`.
 - Marks update everywhere at once: rows, dots (star ring, hollow), trail counts, kept list, header meta.
 - `step_id` sent with a judgment is the step the judged track was in at the time: the source step for the playing track, or the row's step.
 - If the API call fails, the mark reverts and `S-T-JUDGE-ERR` shows.
@@ -724,7 +744,7 @@ No click or double-click on a row, dot, hub, island, trail row, fact name, chip,
 | Trail step | Open it (snapshot) | Nothing | `S-TR-TIP` |
 | Trail stub | Expand that branch | Nothing | — |
 | Kept-list row | Open its step, track selected | Nothing | — |
-| Dig switcher item | Open that dig / new dig | Nothing | — |
+| All digs link (trail) | Open All digs | Nothing | — |
 | List row | Select | Play from this row | Buttons; its dot ringed |
 | Row ▶ / ★ / ✕ | Play from this row / toggle keep / toggle pass | Nothing | — |
 | Row "Sounds like ▾" | Open the move menu for this row | Nothing | — |
@@ -780,7 +800,7 @@ None of these fire while focus is in a text input, textarea or select, except wh
 | U | Dig page, in a dig | Open the parent step | Ignored |
 | Cmd+[ / Cmd+] | Any page | The browser's back and forward, which walk the steps you viewed | Browser's own |
 | V | Dig page, in a dig | Switch List and Map | Ignored |
-| Esc | Anywhere | Close the open menu, picker, switcher or sheet; otherwise collapse the expanded rail; otherwise clear the selection | Closes results, then clears text, then blurs |
+| Esc | Anywhere | Close the open menu, picker or sheet; otherwise collapse the expanded rail; otherwise clear the selection | Closes results, then clears text, then blurs |
 | `+` (or `=`) / `-` | Map or territory canvas | Zoom in / out | — |
 | `0` | Map or territory canvas | Fit | — |
 | 1–9 | Picker | Choose that row | — |
@@ -794,12 +814,12 @@ DOM order and tab order match. Each region shows a 3 px `--focus` outline on its
 1. Skip link `S-SKIP` (visible on focus) → jumps to the list.
 2. Title strip: CRT toggle.
 3. Faceplate: L1 (when loaded), transport (6 buttons), L3 buttons when shown, List, Map, Dig, Feeds, Setup. The iframe is skipped.
-4. Trail: switcher button, tree (one stop, roving), kept-list toggle, kept rows when expanded.
+4. Trail: All digs link, tree (one stop, roving), kept-list toggle, kept rows when expanded.
 5. Centre: H2 and H4 buttons and links, the list (one stop, roving), body buttons (empty-step moves, retry).
 6. Right: map canvas (one stop; the zoom buttons are skipped), inspector buttons and links in reading order.
 7. Key strip: toast "Undo" when shown, "? keys".
 
-Tab wraps to the top. Opening the menu, picker, switcher or sheet moves focus inside it, and closing returns focus to the opener. The key strip's hints follow the region holding focus: trail, list, map, inspector, territory, menu, or search on the new-dig screen. Faceplate and key strip focus show the list hints.
+Tab wraps to the top. Opening the menu, picker or sheet moves focus inside it, and closing returns focus to the opener. The key strip's hints follow the region holding focus: trail, list, map, inspector, territory, menu, or search on the new-dig screen. Faceplate and key strip focus show the list hints.
 
 ### 6.3 Focus visibility
 
@@ -953,7 +973,7 @@ Exact wording. Sentence case in the source; uppercase only via CSS where §3 say
 | S-SB-STARTING | Starting… |
 | S-SB-START-ERR | Couldn't start the dig: {reason}. Your seeds are still here. |
 | S-SB-RECENT | Recent digs |
-| S-SB-RECENT-META | {when} · {s} steps · {k} kept (omit "· {k} kept" at 0; "1 step") |
+| S-SB-RECENT-META | {when} · {s} steps · {k} kept here (omit "· {k} kept here" at 0; "1 step") |
 | S-SB-DAILY | Today's Daily |
 | S-SB-DAILY-META | {n} tracks · {Ddd D Mon} |
 | S-SB-DAILY-FEEDS | See it in Feeds |
@@ -1074,21 +1094,21 @@ Label moves always read "sounds like" (D1). The phrase "released on" never appea
 | S-ROW-DIVIDER-RUN | ~ {i} so far |
 | S-ROW-GONE-DIVIDER | Not in this re-run · {c} tracks step {n} had |
 | S-ROW-BTN | ▶ Play · ★ Keep / ★ Kept · ✕ Pass / ✕ Passed · Dig from ▾ |
+| S-ROW-KEEP-TIP | More like this, in later digs and both feeds. Keep it (K). |
+| S-ROW-KEEP-ON-TIP | Kept. Digger will look for more like this in later digs and both feeds. Click again to take it back. |
 
 ### 8.5 Trail
 
 | Id | Text |
 |---|---|
-| S-TR-META | {s} steps · {k} kept ("1 step"; omit kept at 0) |
-| S-TR-SWITCH | Switch dig |
-| S-TR-NEW | + New dig |
-| S-TR-SWITCH-ROW | {dig name} · {when} · {s} steps · {k} kept ("1 step"; omit kept at 0) |
+| S-TR-META | {s} steps · {h} kept here · {v} keeps seen ("1 step", "1 keep seen") |
+| S-TR-ALL-DIGS | All digs |
 | S-TR-ROOT-1 | sounds like it |
 | S-TR-ROOT-N | sounds like {n} seeds |
 | S-TR-THESE | {k} keeps |
 | S-TR-STUB | + {n} more steps (with keeps: "+ {n} more steps · ★{k}"; 1: "+ 1 more step") |
 | S-TR-TIP | {Sentence} · {c} tracks · {k} kept · {p} passed · {HH:MM} |
-| S-TR-KEPT-H | Kept in this dig ({k}) |
+| S-TR-KEPT-H | Keeps seen here ({k}) |
 | S-TR-KEPT-ROW | {Artist - Title} · step {n} |
 | S-TR-KEPT-EMPTY | Press K while a track plays to keep it |
 | S-TR-LEGEND | ▶ holds the playing track · ~ running |
@@ -1118,6 +1138,7 @@ Label moves always read "sounds like" (D1). The phrase "released on" never appea
 | S-INS-WHY-1 | {Sentence}. Rank {r} of {c}. |
 | S-INS-WHY-N | Close to {k} of your {n} seeds, by cosine.club similarity: {seed} {0.81}, {seed} {0.77}. Rank {r} of {c}. (all: "Close to all {n} seeds, by cosine.club similarity: …"; one: "Close to {seed}: cosine.club similarity {0.81}.") |
 | S-INS-WHY-FURTHER | One step further: sounds like {the label {X} \| the artist {X} \| records {X} is credited on}, which is on {k} picks above. |
+| S-INS-KEEP-HELP | More like this, in later digs and both feeds. |
 | S-INS-SCORE | Digger score {0.79}: Digger's own order, merged from each origin's cosine.club list. The strongest candidate scores 1.00, even if the step hid it. (Shown under every pick's why line, decided 3 Oct 2026: the score is Digger's ranking, not cosine.club's.) |
 | S-INS-SCORE-FURTHER | Digger score {0.79}: Digger's own order for the picks one step further, merged from the cosine.club lists it followed. Their strongest candidate scores 1.00, even if the step hid it. |
 | S-INS-SIMS-H / -FURTHER-H / -BRANCH-H | cosine.club similarity to each seed / cosine.club similarity through the picks above / cosine.club similarity to the branch it followed |
@@ -1196,8 +1217,9 @@ Label moves always read "sounds like" (D1). The phrase "released on" never appea
 
 | Id | Text |
 |---|---|
-| S-T-KEPT | Kept {Artist - Title}. Daily and Weekly look for more like your keeps. Z undoes it. (button: Undo) |
-| S-T-KEPT-WAS | Kept {Artist - Title} (it was passed). Z undoes it. |
+| S-T-KEPT | Kept {Artist - Title}. Digger will look for more like this in later digs and both feeds. Z undoes it. (button: Undo, link: See all keeps →) |
+| S-T-KEPT-WAS | Kept {Artist - Title} (it was passed). Digger will look for more like this in later digs and both feeds. Z undoes it. (button: Undo, link: See all keeps →) |
+| S-T-SEE-KEEPS | See all keeps → |
 | S-T-PASSED | Passed {Artist - Title}. It stays out of your Daily and Weekly. Z undoes it. (button: Undo) |
 | S-T-ALREADY-KEPT | Already kept. |
 | S-T-ALREADY-PASSED | Already passed. |

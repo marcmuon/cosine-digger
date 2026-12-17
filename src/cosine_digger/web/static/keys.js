@@ -20,7 +20,7 @@ const groups = [
     ['U', 'Open the parent step'], ['G', 'Select the playing track and open its step'],
     ['Cmd+[ / Cmd+]', "The browser's back and forward, which walk the steps you viewed"],
     ['V', 'Switch List and Map'],
-    ['Esc', 'Close the picker, menu, switcher or sheet; otherwise collapse the expanded rail; otherwise clear the selection'],
+    ['Esc', 'Close the picker, menu or sheet; otherwise collapse the expanded rail; otherwise clear the selection'],
     ['Esc', 'In search: close results, then clear text, then blur'],
   ]],
   ['Play', [
@@ -31,7 +31,7 @@ const groups = [
     ['Shift+→', 'Seek forward 60 s'],
   ]],
   ['Keep', [
-    ['K', 'Keep the playing track, or the selection when idle'],
+    ['K', 'Keep the playing track, or the selection when idle. More like this, in later digs and both feeds.'],
     ['X', 'Pass the playing track, or the selection when idle; skip the playing track'],
     ['Z / Cmd+Z', 'Undo the last keep or pass'],
   ]],
@@ -216,7 +216,12 @@ export function mountKeys(root, ctx) {
     const undo = event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && key === 'z';
     if ((event.ctrlKey || event.altKey || event.metaKey) && !undo || event.repeat && repeatedActions.has(key)) return;
     let handled = true;
-    if (key === '/') run(actions.openNewDig(), true);
+    if (key === '/') {
+      const search = s.ui.route.page === 'digs' ? document.getElementById('digs-search') :
+        s.ui.route.page === 'keeps' ? document.getElementById('keeps-search') : null;
+      if (search) { event.preventDefault(); search.focus(); search.select(); }
+      else run(actions.openNewDig(), true);
+    }
     else if (key === '?') actions.toggleSheet();
     else if (key === 'g') run(actions.goPlaying(), true);
     else if (key === '[') actions.previous();
