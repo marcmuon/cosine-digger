@@ -297,7 +297,8 @@ function initialState() {
       // digExports: each dig's latest send to YouTube Music this session (a legacy job).
       openReason: 'initial', settings: null, keyDoubt: null, feeds: {}, digExports: {},
       library: {digs: {status: 'idle', items: [], error: null},
-        keeps: {status: 'idle', items: [], error: null}},
+        keeps: {status: 'idle', items: [], error: null},
+        connections: {status: 'idle', clusters: [], recurrences: [], error: null}},
       setup: {health: null, doctor: null, login: null, scan: null, doctorAsked: 0, keyCheckedAt: 0},
       enrichment: null, reducedMotion: false}};
 }
@@ -319,7 +320,7 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
   let state = freeze(initialState()), destroyed = false, intentNumber = 0, userIntent = 0, announcementNumber = 0;
   let settingsRevision = -Infinity, keyEvents = 0;  // the server's settings revision shown; Health and key checks in order
   let searchTimer = null, searchResolve = null, persistTimer = null, lastPersist = -Infinity, refusalTimer = null, lastPlayingAt = null;
-  let rerunTimer = null, digsLibraryRequest = 0, keepsLibraryRequest = 0;
+  let rerunTimer = null, digsLibraryRequest = 0, keepsLibraryRequest = 0, connectionsLibraryRequest = 0;
   let rootPending = null, undoPending = Promise.resolve(), reconnecting = null, hydrated = false;
   const listeners = new Set(), follows = new Map(), judgmentChains = new Map(), completedJobs = new Set(), operationKeys = new Map();
   const acceptedOperations = new Map();
@@ -1459,16 +1460,51 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
     },
     async loadKeepsLibrary({silent = false} = {}) {
       const sequence = ++keepsLibraryRequest;
-      if (!silent) commit((draft) => { draft.ui.library.keeps = {status: 'loading', items: [], error: null}; }, ['ui.library.keeps']);
+      // A shelf refresh may change which keeps are current. Cancel any
+      // in-flight Connections read and drop its snapshot before awaiting the
+      // shelf, so a failed shelf read cannot leave old keeps selectable.
+      connectionsLibraryRequest += 1;
+      commit((draft) => {
+        if (!silent) draft.ui.library.keeps = {status: 'loading', items: [], error: null};
+        draft.ui.library.connections = {status: 'loading', clusters: [], recurrences: [], error: null};
+      }, silent ? ['ui.library.connections'] : ['ui.library.keeps', 'ui.library.connections']);
       try {
         const result = await request('GET', '/api/library/keeps');
         if (sequence !== keepsLibraryRequest) return result;
         commit((draft) => { draft.ui.library.keeps = {status: 'ready', items: result.keeps || [], error: null}; }, ['ui.library.keeps']);
+        // Connections is its own read model; reload it with the shelf so a
+        // judgment, undo or finished job never leaves the panel stale.
+        await actions.loadConnectionsLibrary().catch(() => {});
         return result;
       } catch (error) {
         if (sequence !== keepsLibraryRequest) return null;
-        if (!silent || state.ui.library.keeps.status !== 'ready')
-          commit((draft) => { draft.ui.library.keeps = {status: 'error', items: [], error: error.message}; }, ['ui.library.keeps']);
+        commit((draft) => {
+          if (!silent || state.ui.library.keeps.status !== 'ready')
+            draft.ui.library.keeps = {status: 'error', items: [], error: error.message};
+          draft.ui.library.connections = {status: 'error', clusters: [], recurrences: [], error: error.message};
+        }, ['ui.library.keeps', 'ui.library.connections']);
+        throw error;
+      }
+    },
+    async loadConnectionsLibrary() {
+      const sequence = ++connectionsLibraryRequest;
+      commit((draft) => {
+        draft.ui.library.connections = {status: 'loading', clusters: [], recurrences: [], error: null};
+      }, ['ui.library.connections']);
+      try {
+        const result = await request('GET', '/api/library/connections');
+        if (sequence !== connectionsLibraryRequest) return result;
+        const connections = result.connections || {};
+        commit((draft) => {
+          draft.ui.library.connections = {status: 'ready', clusters: connections.clusters || [],
+            recurrences: connections.recurrences || [], error: null};
+        }, ['ui.library.connections']);
+        return result;
+      } catch (error) {
+        if (sequence !== connectionsLibraryRequest) return null;
+        commit((draft) => {
+          draft.ui.library.connections = {status: 'error', clusters: [], recurrences: [], error: error.message};
+        }, ['ui.library.connections']);
         throw error;
       }
     },
