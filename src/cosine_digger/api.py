@@ -423,6 +423,88 @@ def run_move(
         })
 
 
+def run_deepen(
+    parent_step: dict, parent_picks: list[dict], *,
+    client: CosineClient, discogs_client: httpx.Client | None,
+    exclusions: Exclusions, seed_budget: int = 10,
+    near_limit: int = 25, further_limit: int = 25, branch_limit: int = 3,
+    cancelled: Callable[[], bool] | None = None,
+) -> Iterator[MoveEvent]:
+    """Stream hop-1 Discogs-branch picks for a focused deepen child step."""
+    from .chain import deepen_move_batch
+    from .slice_types import Resolution
+
+    if any(type(limit) is not int or limit < 0 for limit in (near_limit, further_limit, branch_limit)):
+        raise ValueError("invalid move limits")
+    is_cancelled = cancelled if cancelled is not None else lambda: False
+    if is_cancelled():
+        return
+    origins = [Point.model_validate(point) for point in parent_step["origins"]]
+    resolved_tracks: list[Track] = []
+    seed_to_origin: dict[str, str] = {}
+    seen_ids: set[str] = set()
+    for origin in origins:
+        for item in origin.resolved_tracks or []:
+            if item.cosine_id in seen_ids:
+                continue
+            seen_ids.add(item.cosine_id)
+            resolved_tracks.append(Track(
+                id=item.cosine_id,
+                artist=item.artist,
+                track=item.title,
+                name=item.title,
+                video_id=item.video_id,
+            ))
+            seed_to_origin[item.cosine_id] = origin.point_id
+    if not parent_picks and not resolved_tracks:
+        resolution = _seeds.resolve_move_origins(
+            [p.model_copy(update={"resolved_tracks": None, "resolution": None}) for p in origins],
+            parent_step["move"], client=client, discogs_client=discogs_client,
+            seed_budget=seed_budget, cancelled=is_cancelled,
+        )
+    else:
+        resolution = Resolution(origins=origins, resolved_tracks=resolved_tracks, seed_to_origin=seed_to_origin)
+    if is_cancelled():
+        return
+    yield MoveEvent(event="note", data={
+        "code": "S-HDR-PROGRESS", "params": {"i": 0, "n": further_limit},
+        "message": f"going one step further · 0 of {further_limit}", "phase": "resolve",
+        "progress": {"origins": [point.to_dict() for point in resolution.origins]},
+    })
+    batch = deepen_move_batch(
+        resolution, parent_picks, client, discogs_client=discogs_client, exclusions=exclusions,
+        near_limit=near_limit, further_limit=further_limit, branch_limit=branch_limit,
+        cancelled=is_cancelled,
+    )
+    if batch is None or is_cancelled():
+        return
+    yield MoveEvent(event="batch", data={
+        "hop": 1, "start_rank": 1, "target_count": further_limit,
+        "label": "further", "count": len(batch.candidates),
+        "score_floor": min((candidate.ranked.final_score for candidate in batch.candidates), default=None),
+    })
+    rank = 0
+    for candidate in batch.candidates:
+        if is_cancelled():
+            return
+        rank += 1
+        item = candidate.ranked.track
+        yield MoveEvent(event="pick", data={
+            "rank": rank, "track_key": track_key(item), "cosine_id": item.id,
+            "artist": item.artist, "title": item.track or item.name,
+            "video_id": item.video_id, "score": candidate.ranked.final_score,
+            "batch": 1, "route": {**candidate.route, "move": parent_step["move"]},
+            "facts": candidate.facts.to_dict() if candidate.facts is not None else None,
+            "facts_state": candidate.facts_state,
+        })
+    for note in batch.notes:
+        if is_cancelled():
+            return
+        yield MoveEvent(event="note", data=note)
+    if batch.hidden and not is_cancelled():
+        yield MoveEvent(event="note", data=hidden_note(batch.hidden, "further"))
+
+
 # Exclusion reasons as the step header words them, in display order.
 HIDDEN_REASONS = {
     "owned": "you own",

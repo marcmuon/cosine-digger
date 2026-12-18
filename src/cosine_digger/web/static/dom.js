@@ -473,7 +473,29 @@ export const strings = Object.freeze({
   "S-SB-LIB-NOTIDX-IMP": "in your {Source} library · not on cosine.club, so the dig would start from indexed tracks by {Artist} and say so",
   "S-SB-LIB-IDX-UNKNOWN-IMP": "in your {Source} library · index check unavailable",
   "S-ROW-KEPT-PREVIOUSLY": "★ kept previously",
-  "S-ROW-PASSED-PREVIOUSLY": "✕ passed previously"
+  "S-ROW-PASSED-PREVIOUSLY": "✕ passed previously",
+  "S-SB-DEPTH-NEAR": "Near",
+  "S-SB-DEPTH-DEEP": "Deep",
+  "S-SB-DEPTH-NEAR-TIP": "Near: ~25 picks in ~2s",
+  "S-SB-DEPTH-DEEP-TIP": "Deep: +25 Discogs label/artist/credit branches in ~25s",
+  "S-SB-DEPTH-NEAR-NOTE": "Near: ~25 picks in ~2s",
+  "S-SB-DEPTH-DEEP-NOTE": "Deep: ~25 near picks right away, then +25 Discogs label, artist & credit branches (~25s)",
+  "S-SB-DEPTH-NOTOKEN": "Deep needs a Discogs token in Setup.",
+  "S-SB-DEPTH-MALFORMED": "Deep needs a valid Discogs token — fix it in Setup.",
+  "S-DEEPEN-BTN": "Go deeper via Discogs (+25 picks · ~25s)",
+  "S-DEEPEN-SHORT": "Go deeper »",
+  "S-DEEPEN-DESC": "Follows the labels, artists and credits from these picks into up to 25 fresh tracks.",
+  "S-DEEPEN-DONE": "Already deepened via Discogs in step {n}.",
+  "S-DEEPEN-OPEN": "Open step {n} →",
+  "S-DEEPEN-NOTOKEN": "Go deeper via Discogs needs a Discogs token in Setup.",
+  "S-DEEPEN-MALFORMED": "Go deeper via Discogs needs a valid Discogs token — paste it again in Setup.",
+  "S-HDR-FROM-DEEPEN": "from step {p}: Discogs labels, artists and credits",
+  "S-HDR-PROGRESS-DEEPEN-WAIT": "following Discogs labels, artists & credits (~25s)…",
+  "S-HDR-PROGRESS-DEEPEN": "going one step further via Discogs · {i} of {n}",
+  "S-ROW-DIVIDER-DEEPEN": "Deeper via Discogs · sounds like the labels, artists and people from step {p}",
+  "S-INS-WHY-DEEPEN": "One step further: sounds like {subject}, which is on {k} picks in step {p}.",
+  "S-INS-WHY-DEEPEN-SEED": "One step further: sounds like {subject}, reached from step {p}'s seed.",
+  "S-INS-SIMS-DEEPEN-H": "cosine.club similarity through step {p}'s picks"
 });
 
 

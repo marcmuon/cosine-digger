@@ -40,6 +40,14 @@ class InputPoint(Point):
 
 class DigBody(Body):
     seeds: list[InputPoint] = Field(min_length=1, max_length=10)
+    further: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if not self.further:
+            data.pop("further", None)
+        return data
 
 
 class StepBody(Body):
@@ -201,7 +209,7 @@ def _search_note(exc: Exception) -> dict:
     return {"code": code, "message": message.format(**params), "params": params, "state": state}
 
 
-def _require_discogs(config, points):
+def _require_discogs(config, points, *, require: bool = False, reason: str = "Deep digging via Discogs"):
     # Discogs is optional: a missing or malformed token never blocks a track dig (P9).
     try:
         if usable_key(config.discogs_token, "DISCOGS_TOKEN"):
@@ -209,6 +217,10 @@ def _require_discogs(config, points):
         malformed = False
     except ValueError:
         malformed = True
+    if require:
+        raise HTTPException(422, f"{reason} needs Discogs, and the Discogs token has a space or line "
+                                 "break in it. Paste it again in Setup." if malformed else
+                            f"{reason} needs a Discogs token. Add one in Setup.")
     for point in points:
         kind = point.kind
         if point.url and urlsplit(point.url).hostname in {"discogs.com", "www.discogs.com"}:
@@ -408,10 +420,11 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
     def dig_create(body: DigBody, request: Request):
         def create(conn):
             points = _points(conn, body.seeds)
-            _require_discogs(get_config(), points)
+            _require_discogs(get_config(), points, require=body.further, reason="Deep digging via Discogs")
             points = [Point.model_validate(item) for item in redact([p.to_dict() for p in points])]
             dig_id = storage.create_dig(conn, points)
-            identity = api.record_step(conn, dig_id=dig_id, parent_id=None, origins=points, move="seed", further=False)
+            identity = api.record_step(conn, dig_id=dig_id, parent_id=None, origins=points,
+                                       move="seed", further=body.further)
             return identity, True
         return submit(request, body, "root", create)
 
@@ -473,7 +486,13 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
                 raise ValueError("scope and count apply only to keeps")
             if not original and body.source_selection_id is not None:
                 context = {**(context or {}), "source_selection_id": body.source_selection_id}
-            _require_discogs(get_config(), points)
+            is_deepen_repeat = bool(original and original["context"].get("deepen"))
+            is_deep_root_repeat = bool(original and original["move"] == "seed" and original["further"])
+            _require_discogs(
+                get_config(), points,
+                require=is_deepen_repeat or is_deep_root_repeat,
+                reason="Go deeper via Discogs" if is_deepen_repeat else "Deep digging via Discogs",
+            )
             points = [Point.model_validate(item) for item in redact([p.to_dict() for p in points])]
             identity = api.record_step(conn, dig_id=parent["dig_id"], parent_id=parent_id, origins=points,
                 move=body.move, further=body.further, rerun_of=body.rerun_of,
@@ -490,6 +509,37 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
             return identity, launch
         operation = "retry" if body.retry_step_id else "rerun" if body.rerun_of else "move"
         return submit(request, body, operation, create)
+
+    @app.post("/api/steps/{step_id}/deepen")
+    def step_deepen(step_id: str, request: Request, body: EmptyBody | None = None):
+        payload = body or EmptyBody()
+        def create(conn):
+            try:
+                parent_content = storage.get_step_content(conn, step_id)
+            except ValueError:
+                raise HTTPException(404, "Saved item not found") from None
+            parent = parent_content["step"]
+            if parent["status"] != "done":
+                raise HTTPException(422, "Wait for this step to finish before going deeper.")
+            if parent["further"] or parent["context"].get("deepen"):
+                raise HTTPException(422, "This step already went one step further via Discogs.")
+            if not parent_content["picks"] and not any(origin.get("resolved_tracks") for origin in parent["origins"]):
+                raise HTTPException(422, "This step has no resolved tracks or picks to go deeper from.")
+            _require_discogs(get_config(), [], require=True, reason="Go deeper via Discogs")
+            points = [
+                Point.model_validate(origin).model_copy(update={"resolved_tracks": None, "resolution": None})
+                for origin in parent["origins"]
+            ]
+            context = {"deepen": True}
+            if parent["move"] == "these":
+                context["these_scope"] = parent["context"].get("these_scope")
+                context["requested_count"] = parent["context"].get("requested_count")
+            identity = api.record_step(
+                conn, dig_id=parent["dig_id"], parent_id=parent["id"], origins=points,
+                move=parent["move"], further=True, context=context,
+            )
+            return identity, identity.created
+        return submit(request, payload, f"deepen:{step_id}", create)
 
     def _resolve_keep_cosine_id(conn, track_key: str, step_id: str) -> str | None:
         row = conn.execute(

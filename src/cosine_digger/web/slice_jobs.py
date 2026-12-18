@@ -55,6 +55,12 @@ def _run_move(*args, **kwargs):
     return run_move(*args, **kwargs)
 
 
+def _run_deepen(*args, **kwargs):
+    from ..api import run_deepen
+
+    return run_deepen(*args, **kwargs)
+
+
 class _MoveClient:
     """Retry GUI transport failures and retain provider release links for facts."""
     def __init__(self, client, *, cancelled=None):
@@ -483,9 +489,17 @@ class SliceRuntime:
                 stack.callback(client.close)
                 move_client = _MoveClient(client, cancelled=worker.cancelled)
                 metadata = stack.enter_context(self._discogs_client(cfg, tracker, priority="foreground"))
-                events = iter(_run_move(origins, step["move"], step["further"], client=move_client,
-                                        discogs_client=metadata, exclusions=exclusions,
-                                        cancelled=worker.cancelled.is_set))
+                if step["context"].get("deepen"):
+                    parent_content = self._snapshot(step["parent_id"])
+                    events = iter(_run_deepen(
+                        parent_content["step"], parent_content["picks"],
+                        client=move_client, discogs_client=metadata, exclusions=exclusions,
+                        cancelled=worker.cancelled.is_set,
+                    ))
+                else:
+                    events = iter(_run_move(origins, step["move"], step["further"], client=move_client,
+                                            discogs_client=metadata, exclusions=exclusions,
+                                            cancelled=worker.cancelled.is_set))
                 if hasattr(events, "close"):
                     stack.callback(events.close)
                 for event in events:

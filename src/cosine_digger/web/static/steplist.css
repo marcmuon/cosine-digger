@@ -96,6 +96,27 @@
 :is(#step-region, #slim-list-region) .steplist-divider { display: flex; align-items: center; gap: 8px; min-height: 32px; border-block: 1px dotted var(--line); color: var(--muted); font: 0.6875rem var(--f-ui); text-transform: uppercase; }
 #step-region .steplist-body { padding: 0 10px 10px; color: var(--muted); font-size: 0.875rem; }
 #step-region .steplist-body .btn { margin-right: 4px; }
+#step-region .steplist-deepen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 10px;
+  padding: 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+#step-region .steplist-deepen .btn {
+  height: auto;
+  min-height: 36px;
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
+  line-height: 1.35;
+}
+#step-region .steplist-deepen-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+#step-region .steplist-deepen-desc { margin: 0; color: var(--muted); font-size: 0.8125rem; line-height: 1.45; }
+#step-region .steplist-deepen-warn { color: var(--st-warning); }
 #step-region .steplist-error { color: var(--st-error); }
 #slim-list-region .steplist-row { height: 36px; gap: 4px; padding-block: 0; }
 #slim-list-region .steplist-track { flex-basis: 0; min-width: 0; }

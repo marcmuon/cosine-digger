@@ -204,7 +204,8 @@ export function mountTerritory(root, {store, h, text, clock}) {
       const status = step.status === 'failed' ? '!' : step.status === 'stopped' ? '‖' :
         !selectors.isPicksComplete(s, step.id) ? '~' : step.rerun_of ? 'changed' : '';
       const prefix = `${playing ? '▶ ' : ''}${step.number} · `;
-      let name = step.origins.map((point) => point.name).join(', ');
+      let name = step.context?.deepen ? `Deeper from step ${s.steps.byId[step.parent_id]?.number || ''}` :
+        step.origins.map((point) => point.name).join(', ');
       const maxWidth = Math.max(64, Math.min(220, 300 * camera.scale));
       const suffix = status ? ` ${status}` : '';
       while (name.length > 1 && ctx.measureText(prefix + name + suffix).width > maxWidth)

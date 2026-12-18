@@ -86,10 +86,11 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
     return {i: picks.filter(pick => pick.facts_state !== 'loading').length, n: picks.length,
       loading: picks.some(pick => pick.facts_state === 'loading')};
   }
-  function why(pick, step, picks) {
+  function why(s, pick, step, picks) {
     const route = pick.route, origins = step.origins || [];
     const names = Object.fromEntries(origins.map(point => [point.point_id, point.name]));
     const close = route.close_seed_ids || [], scores = route.seed_scores || {};
+    const parentNumber = step.context?.deepen ? s.steps.byId[step.parent_id]?.number || '' : '';
     const params = {r: pick.rank, c: picks.length || step.counts?.picks || pick.rank,
       '0.79': scoreText(pick.score), n: route.seed_count ?? origins.length, k: close.length,
       seed: names[route.nearest_seed || route.layout_seed] || origins[0]?.name || '',
@@ -98,7 +99,11 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
     if (route.hop === 1) {
       // The server describes the branch; via is not a release fact or a seed measurement.
       const subject = (route.why || '').replace(/^one step further: sounds like /i, '');
-      wording = text('S-INS-WHY-FURTHER', {subject, k: route.parent_pick_ranks?.length || 0});
+      wording = step.context?.deepen
+        ? (route.parent_pick_ranks?.length
+            ? text('S-INS-WHY-DEEPEN', {subject, k: route.parent_pick_ranks.length, p: parentNumber})
+            : text('S-INS-WHY-DEEPEN-SEED', {subject, p: parentNumber}))
+        : text('S-INS-WHY-FURTHER', {subject, k: route.parent_pick_ranks?.length || 0});
     } else if (!close.length) wording = text(route.nearest_seed == null ? 'S-INS-WHY-UNMEASURED' : 'S-INS-WHY-NEAREST', params);
     else if (origins.length === 1) wording = text('S-INS-WHY-1', {...params, Sentence: step.header.replace(/[.]$/, '')});
     else if (close.length === 1) wording = text('S-INS-WHY-SEED', {seed: names[close[0]] || close[0], '0.81': scoreText(scores[close[0]])});
@@ -106,11 +111,12 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
     const result = section('why', text('S-INS-WHY-H'), h('p', {}, wording));
     const scoreId = route.hop === 1 ? 'S-INS-SCORE-FURTHER' : 'S-INS-SCORE';
     result.append(h('p', {className: 'inspector-muted inspector-nearness'}, text(scoreId, {'0.79': scoreText(pick.score)})));
-    if (route.hop === 1 || (origins.length > 1 && !origins.every(origin => close.includes(origin.point_id)))) {
+    if ((route.hop === 1 && (!step.context?.deepen || route.parent_pick_ranks?.length)) ||
+        (origins.length > 1 && !origins.every(origin => close.includes(origin.point_id)))) {
       const list = h('dl', {className: 'inspector-scores'});
       for (const origin of origins) list.append(h('dt', {}, origin.name), h('dd', {}, scoreText(scores[origin.point_id])));
       result.append(h('h4', {className: 'inspector-muted'},
-        text(route.hop === 1 ? 'S-INS-SIMS-FURTHER-H' : 'S-INS-SIMS-H')), list);
+        route.hop === 1 ? (step.context?.deepen ? text('S-INS-SIMS-DEEPEN-H', {p: parentNumber}) : text('S-INS-SIMS-FURTHER-H')) : text('S-INS-SIMS-H')), list);
     }
     if (route.hop === 1 && Object.keys(route.branch_seed_scores || {}).length) {
       const branchScores = h('dl', {className: 'inspector-scores'});
@@ -204,7 +210,7 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
       h('p', {className: 'inspector-muted inspector-keep-help'}, text('S-INS-KEEP-HELP')),
       pick.step_id !== step.id && h('p', {className: 'inspector-muted'}, text('S-ROW-GONE-DIVIDER', {c: step.diff.gone_picks.length, n: source.number}),
         openLink(s, source.id, source.dig_id, selectionId(pointOf(pick)), text('S-INS-ORIGIN-FROM', {p: source.number}), 'gone-source')),
-      why(pick, source, selectors.orderedPicks(s, pick.step_id)), alsoIn(s, pick, marks), facts(s, pick, source, step)];
+      why(s, pick, source, selectors.orderedPicks(s, pick.step_id)), alsoIn(s, pick, marks), facts(s, pick, source, step)];
   }
   function resource(s, step, point) {
     const hub = step.hubs.find(item => item.hub_key === point.point_id);
@@ -252,7 +258,7 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
       [['step', kept, 'S-INS-SUM-M'], ['dig', digKept, 'S-INS-SUM-SHIFTM']];
     rows.push(h('div', {className: 'inspector-actions'}, moves.filter(([, keeps]) => keeps.length).map(([scope, keeps, label]) =>
       button(`keeps-${scope}`, text(label, {k: keeps.length}),
-        () => store.actions.soundsLikeKeeps({scope}), {disabled: s.ui.server !== 'up'}))),
+        event => store.actions.soundsLikeKeeps({scope, further: event.shiftKey}), {disabled: s.ui.server !== 'up'}))),
     h('p', {className: 'inspector-muted'}, text('S-INS-SUM-HINT')));
     return rows;
   }

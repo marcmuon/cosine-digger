@@ -30,12 +30,12 @@ from .discogs import (
 )
 from .fusion import RankedTrack, fuse_move_tracks, fuse_similar_tracks, ordered_map
 from .httpcache import HttpCache
+from .models import Track
 from .seeds import resolve_move_origins
-from .slice_types import MoveBatch, MoveCandidate, Point, Resolution
+from .slice_types import Facts, MoveBatch, MoveCandidate, Point, Resolution
 from .taste import normalize_artist
 
 if TYPE_CHECKING:
-    from .models import Track
     from .playlists import Exclusions
 
 logger = logging.getLogger(__name__)
@@ -781,6 +781,26 @@ class _MoveAdmission:
                     self.videos.add(track.video_id)
         self.keys.discard("|")
 
+    def exclude_picks(self, picks: list[dict]) -> None:
+        for pick in picks:
+            if pick.get("track_key"):
+                self.keys.add(pick["track_key"])
+            if pick.get("cosine_id"):
+                self.ids.add(pick["cosine_id"])
+            if pick.get("video_id"):
+                self.videos.add(pick["video_id"])
+            for alias in (pick.get("route") or {}).get("aliases") or ():
+                if alias.get("cosine_id"):
+                    self.ids.add(alias["cosine_id"])
+                if alias.get("video_id"):
+                    self.videos.add(alias["video_id"])
+            artist = normalize_artist(pick.get("artist") or "") or (
+                f"track:{pick['track_key']}" if pick.get("track_key") else ""
+            )
+            if artist:
+                self.artists.add(artist)
+        self.keys.discard("|")
+
     def admit(self, candidates: list[MoveCandidate], limit: int) -> list[MoveCandidate]:
         from .api import track_key
 
@@ -983,7 +1003,6 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
     The caller owns both clients and completion/facts persistence. Cosine
     failures propagate; Discogs expansion failures only warn and keep near.
     """
-    from .api import track_key
     from .fusion import move_why
 
     if any(type(limit) is not int or limit < 0 for limit in (near_limit, further_limit, branch_limit)):
@@ -1010,7 +1029,23 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
     yield MoveBatch(hop=0, candidates=near, hidden=admission.take_hidden())
     if not further or is_cancelled():
         return
+    batch = _expand_further_batch(
+        near, resolution, client, discogs_client=discogs_client, admission=admission,
+        further_limit=further_limit, branch_limit=branch_limit, cancelled=is_cancelled,
+    )
+    if batch is not None:
+        yield batch
 
+
+def _expand_further_batch(
+    near: list[MoveCandidate], resolution: Resolution, client: CosineClient, *,
+    discogs_client: httpx.Client | None, admission: _MoveAdmission,
+    further_limit: int, branch_limit: int, cancelled: Callable[[], bool],
+    from_picks: bool = True,
+) -> MoveBatch | None:
+    from .api import track_key
+
+    order = [point.point_id for point in resolution.origins]
     notes: list[dict] = []
     branch_results: list[list[MoveCandidate]] = []
 
@@ -1021,11 +1056,11 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
     if discogs_client is None:
         notes.append(_further_note("no_token"))
     elif near and branch_limit and further_limit:
-        branches = _extract_move_branches(near, resolution, discogs_client, notes, is_cancelled)[:branch_limit]
+        branches = _extract_move_branches(near, resolution, discogs_client, notes, cancelled)[:branch_limit]
         resolved = []
         for entry in branches:
-            if is_cancelled():
-                return
+            if cancelled():
+                return None
             if rate_reserve_reached():
                 notes.append(_further_note("rate_reserve"))
                 break
@@ -1035,7 +1070,7 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
             try:
                 source = resolve_move_origins([point], branch.type, client=client,
                                               discogs_client=discogs_client, cosine_budget=15,
-                                              cancelled=is_cancelled)
+                                              cancelled=cancelled)
             except BudgetExhausted:
                 notes.append(_further_note("budget"))
                 break
@@ -1048,8 +1083,8 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
             if source.resolved_tracks:
                 resolved.append((entry, source))
         for entry, source in resolved:
-            if is_cancelled():
-                return
+            if cancelled():
+                return None
             if rate_reserve_reached():
                 notes.append(_further_note("rate_reserve"))
                 break
@@ -1065,19 +1100,88 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
             for candidate in candidates:
                 route = {**candidate.route, "further": True, "hop": 1, "via": via,
                          "branch": entry.route_branch(), "parent_via": branch.parent_via,
-                         "parent_pick_ranks": [rank for rank, _ in entry.parents],
-                         "parent_pick_keys": [track_key(parent.ranked.track) for _, parent in entry.parents],
+                         "parent_pick_ranks": [rank for rank, _ in entry.parents] if from_picks else [],
+                         "parent_pick_keys": [track_key(parent.ranked.track) for _, parent in entry.parents] if from_picks else [],
                          "seed_scores": parent_scores.copy(), "attribution": "via_parent",
                          "branch_seed_scores": candidate.route["seed_scores"].copy(),
                          "why": f"one step further: sounds like {subject}"}
                 tagged.append(candidate.model_copy(deep=True, update={"route": route,
                     "ranked": candidate.ranked.model_copy(update={"hop": 1, "via": via})}))
             branch_results.append(tagged)
-    if is_cancelled():
-        return
+    if cancelled():
+        return None
     candidates = _merge_move_branches(branch_results, resolution) if branch_results else []
     if not candidates and not notes and branch_limit and further_limit:
         notes.append(_further_note("missing"))
     notes = list({(note["code"], note["message"]): note for note in notes}.values())
     further_picks = admission.admit(candidates, further_limit)
-    yield MoveBatch(hop=1, candidates=further_picks, notes=notes, hidden=admission.take_hidden())
+    return MoveBatch(hop=1, candidates=further_picks, notes=notes, hidden=admission.take_hidden())
+
+
+def deepen_move_batch(
+    resolution: Resolution, parent_picks: list[dict], client: CosineClient, *,
+    discogs_client: httpx.Client | None, exclusions: Exclusions,
+    near_limit: int = 25, further_limit: int = 25, branch_limit: int = 3,
+    cancelled: Callable[[], bool] | None = None,
+) -> MoveBatch | None:
+    """Expand a completed near-only step into hop-1 Discogs branches without duplicating near picks."""
+    if any(type(limit) is not int or limit < 0 for limit in (near_limit, further_limit, branch_limit)):
+        raise ValueError("move limits must be nonnegative integers")
+    is_cancelled = cancelled if cancelled is not None else lambda: False
+    if is_cancelled():
+        return None
+    cap = max(2, (near_limit + further_limit) // 5)
+    admission = _MoveAdmission(resolution, exclusions, cap)
+    admission.exclude_picks(parent_picks)
+    near_candidates: list[MoveCandidate] = []
+    if parent_picks:
+        for pick in parent_picks:
+            facts_raw = pick.get("facts")
+            facts = Facts.model_validate(facts_raw) if pick.get("facts_state") == "ready" and facts_raw else None
+            facts_state = (
+                "ready" if facts is not None
+                else "missing" if pick.get("facts_state") == "missing"
+                else "loading"
+            )
+            track = Track(
+                id=pick["cosine_id"],
+                artist=pick["artist"],
+                track=pick["title"],
+                name=pick["title"],
+                video_id=pick.get("video_id"),
+                external_link=facts.release_url if facts is not None else None,
+            )
+            seed_scores = {k: float(v) for k, v in (pick["route"].get("seed_scores") or {}).items() if v is not None}
+            ranked = RankedTrack(
+                track=track,
+                match_count=max(1, len(seed_scores)),
+                avg_score=sum(seed_scores.values()) / len(seed_scores) if seed_scores else float(pick["score"]),
+                final_score=float(pick["score"]),
+                seed_scores=seed_scores,
+                hop=0,
+                via="seed",
+            )
+            near_candidates.append(MoveCandidate(
+                ranked=ranked, route=dict(pick["route"]), facts=facts, facts_state=facts_state,
+            ))
+    else:
+        order = [point.point_id for point in resolution.origins]
+        for track in resolution.resolved_tracks[:10]:
+            scores = {origin: None for origin in order}
+            ranked = RankedTrack(
+                track=track,
+                match_count=0,
+                avg_score=0.0,
+                final_score=0.0,
+                seed_scores={},
+                hop=0,
+                via="seed",
+            )
+            near_candidates.append(MoveCandidate(
+                ranked=ranked, route={"seed_scores": scores}, facts=None, facts_state="loading",
+            ))
+    return _expand_further_batch(
+        near_candidates, resolution, client, discogs_client=discogs_client, admission=admission,
+        further_limit=further_limit, branch_limit=branch_limit, cancelled=is_cancelled,
+        from_picks=bool(parent_picks),
+    )

@@ -27,7 +27,7 @@ export function mountSeedbox(root, ctx) {
   const actions = store.actions;
   let destroyed = false, wasActive = false, rowSerial = 0, actionGesture = false, countdownTimer = null;
   const chipNodes = new Map(), resultNodes = new Map();
-  let recentSignature = null, noteSignature = null, blockedSignature = null;
+  let recentSignature = null, noteSignature = null, blockedSignature = null, depthNoteSignature = null;
 
   function singleClick(event) {
     event.stopPropagation();
@@ -107,6 +107,16 @@ export function mountSeedbox(root, ctx) {
   const blocked = h('p', {id: 'seed-blocked', className: 'seedbox-note', role: 'alert', hidden: true});
   const start = h('button', {type: 'button', className: 'btn btn--go', 'data-action': 'start-dig',
     onclick: (event) => { if (singleClick(event)) actions.startDig().catch(report); }, ondblclick: stopDoubleClick});
+  const nearBtn = h('button', {type: 'button', id: 'seed-depth-near', className: 'mode-btn seedbox-depth-btn',
+    'data-action': 'depth-near', 'aria-pressed': 'true', title: text('S-SB-DEPTH-NEAR-TIP'),
+    onclick: (event) => { if (singleClick(event)) actions.setSearchFurther(false); }, ondblclick: stopDoubleClick},
+    h('span', {className: 'mode-btn__led', 'aria-hidden': 'true'}), text('S-SB-DEPTH-NEAR'));
+  const deepBtn = h('button', {type: 'button', id: 'seed-depth-deep', className: 'mode-btn seedbox-depth-btn',
+    'data-action': 'depth-deep', 'aria-pressed': 'false', title: text('S-SB-DEPTH-DEEP-TIP'),
+    onclick: (event) => { if (singleClick(event)) actions.setSearchFurther(true); }, ondblclick: stopDoubleClick},
+    h('span', {className: 'mode-btn__led', 'aria-hidden': 'true'}), text('S-SB-DEPTH-DEEP'));
+  const depthToggle = h('div', {className: 'modes seedbox-depth', role: 'group', 'aria-label': 'Dig depth'}, nearBtn, deepBtn);
+  const depthNote = h('p', {id: 'seed-depth-note', className: 'seedbox-depth-note', 'aria-live': 'polite'});
   function keyButton(kind) {
     return h('button', {type: 'button', className: 'btn btn--small', 'data-action': kind === 'fix' ? 'fix-key' : 'add-key',
       onclick: (event) => { if (singleClick(event)) actions.openConnect().catch(report); }, ondblclick: stopDoubleClick},
@@ -142,7 +152,8 @@ export function mountSeedbox(root, ctx) {
       h('div', {className: 'seedbox-input-row'}, chips, input, h('kbd', {className: 'seedbox-slash'}, '/')),
       hint, blocked, error, results,
       h('p', {id: 'seed-links', className: 'seedbox-links'}, text('S-SB-LINKS')),
-      h('div', {className: 'seedbox-start-row'}, start, h('span', {className: 'seedbox-aside'}, text('S-SB-BTN-HINT'))), recent)));
+      h('div', {className: 'seedbox-start-row'}, start, depthToggle, h('span', {className: 'seedbox-aside'}, text('S-SB-BTN-HINT'))),
+      depthNote, recent)));
 
   // Keep existing nodes in place so store updates preserve focus and pointer targets.
   function reconcile(parent, nodes) {
@@ -284,6 +295,24 @@ export function mountSeedbox(root, ctx) {
     else input.removeAttribute('aria-activedescendant');
     start.disabled = !search.chips.length || search.submitting || s.ui.server !== 'up';
     start.textContent = text(search.submitting ? 'S-SB-STARTING' : 'S-SB-BTN', {n: search.chips.length, seeds: search.chips});
+    const discogs = selectors.discogsToken(s);
+    const noDiscogs = discogs.known && !discogs.usable;
+    const isDeep = !!search.further && !noDiscogs;
+    nearBtn.setAttribute('aria-pressed', String(!isDeep));
+    deepBtn.setAttribute('aria-pressed', String(isDeep));
+    deepBtn.disabled = noDiscogs;
+    deepBtn.title = noDiscogs ? text(discogs.malformed ? 'S-SB-DEPTH-MALFORMED' : 'S-SB-DEPTH-NOTOKEN') : text('S-SB-DEPTH-DEEP-TIP');
+    const depthKey = noDiscogs ? (discogs.malformed ? 'malformed' : 'notoken') : isDeep ? 'deep' : 'near';
+    if (depthKey !== depthNoteSignature) {
+      depthNoteSignature = depthKey;
+      depthNote.classList.toggle('seedbox-depth-note--warn', noDiscogs);
+      if (noDiscogs) {
+        const parts = text(discogs.malformed ? 'S-SB-DEPTH-MALFORMED' : 'S-SB-DEPTH-NOTOKEN').split('Setup');
+        depthNote.replaceChildren(parts[0], h('a', {href: '#setup'}, 'Setup'), parts[1] || '');
+      } else {
+        depthNote.textContent = text(isDeep ? 'S-SB-DEPTH-DEEP-NOTE' : 'S-SB-DEPTH-NEAR-NOTE');
+      }
+    }
 
     const digs = s.digs.order.map((id) => s.digs.byId[id]).filter(Boolean)
       .sort((a, b) => b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id)).slice(0, 5);

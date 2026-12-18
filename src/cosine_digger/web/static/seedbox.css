@@ -90,7 +90,12 @@
 #new-dig-region .seedbox-note { margin: 6px 0 12px; color: var(--st-warning); font-size: 0.875rem; }
 #new-dig-region .seedbox-note .btn { margin-left: 4px; vertical-align: middle; }
 #new-dig-region .seedbox-links { margin: 14px 0; }
-#new-dig-region .seedbox-start-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+#new-dig-region .seedbox-start-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+#new-dig-region .seedbox-depth { flex: 0 0 auto; gap: 4px; }
+#new-dig-region .seedbox-depth-btn { flex: 0 0 auto; min-height: 36px; padding: 6px 10px; font-size: 0.75rem; }
+#new-dig-region .seedbox-depth-note { margin: 8px 0 0; color: var(--muted); font-size: 0.8125rem; line-height: 1.45; }
+#new-dig-region .seedbox-depth-note--warn { color: var(--st-warning); }
+#new-dig-region .seedbox-depth-note a { color: inherit; text-decoration: underline; }
 #new-dig-region .seedbox-recent { margin-top: 28px; }
 #new-dig-region .seedbox-recent-link {
   display: flex;

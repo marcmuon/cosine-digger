@@ -34,6 +34,7 @@ function mountList(root, {store, h, text, clock}, slim) {
   const tag = h('span', {className: 'steplist-tag'});
   const meta = h('span', {className: 'steplist-meta'});
   const play = button('play-step', '▶ Play step');
+  const deepenBtn = button('deepen', text('S-DEEPEN-SHORT'));
   const rerun = button('rerun', 'Re-run');
   const later = h('span', {className: 'steplist-later'});
   const from = h('a', {className: 'steplist-from', 'data-action': 'from'});
@@ -48,7 +49,7 @@ function mountList(root, {store, h, text, clock}, slim) {
     h('header', {className: 'steplist-header'},
       h('div', {className: 'steplist-headline'}, heading, tag),
       h('div', {className: 'steplist-metadata'}, meta,
-        h('span', {className: 'steplist-header-actions'}, play, rerun), later),
+        h('span', {className: 'steplist-header-actions'}, play, deepenBtn, rerun), later),
       from, notes, progress, comparison);
   if (!slim) heading.append(number, sentence);
   const list = h('div', {className: 'steplist-rows', role: 'listbox', 'aria-label': 'Tracks'});
@@ -114,10 +115,9 @@ function mountList(root, {store, h, text, clock}, slim) {
             omitted ? origin.name !== omitted : !none || origin.resolution !== 'missing')}));
           break;
         }
+        case 'deepen':
         case 'further':
-          run(store.actions.startMove({parentStepId: step.parent_id, origins: step.origins,
-            move: step.move, further: true, scope: step.context?.these_scope,
-            requested_count: step.context?.requested_count})); break;
+          run(store.actions.deepenStep(step.id)); break;
         case 'alternative':
           run(store.actions.chooseMove(control.dataset.move, {point: emptySource(step, s)})); break;
         case 'setup': run(store.actions.openRoute({page: 'setup'})); break;
@@ -270,7 +270,9 @@ function mountList(root, {store, h, text, clock}, slim) {
 
   function originLine(step, s) {
     const parent = s.steps.byId[step.parent_id], source = step.context?.source_point;
-    if (!parent || !source) return '';
+    if (!parent) return '';
+    if (step.context?.deepen) return text('S-HDR-FROM-DEEPEN', {p: parent.number});
+    if (!source) return '';
     if (step.context?.source_selection_id?.startsWith('origin:'))
       return text('S-HDR-FROM-ORIGIN', {p: parent.number, name: source.name});
     if (step.move === 'these') {
@@ -309,6 +311,26 @@ function mountList(root, {store, h, text, clock}, slim) {
       'HH:MM': formatWhen(step.started_at), c: picks.length, k: selectors.keepsForStep(s, step.id).length,
       p: picks.filter((pick) => selectors.marks(s, pick.id).passed).length});
     play.disabled = !picks.length;
+    const canDeepen = selectors.canDeepen(s, step);
+    const deepened = canDeepen ? selectors.deepenedChild(s, step.id) : null;
+    const discogs = selectors.discogsToken(s);
+    const noDiscogs = discogs.known && !discogs.usable;
+    deepenBtn.hidden = !canDeepen;
+    if (canDeepen) {
+      if (deepened) {
+        deepenBtn.dataset.action = 'open-step';
+        deepenBtn.dataset.stepId = deepened.id;
+        deepenBtn.textContent = text('S-DEEPEN-OPEN', {n: deepened.number});
+        deepenBtn.disabled = false;
+        deepenBtn.title = text('S-DEEPEN-DONE', {n: deepened.number});
+      } else {
+        deepenBtn.dataset.action = 'deepen';
+        delete deepenBtn.dataset.stepId;
+        deepenBtn.textContent = text('S-DEEPEN-SHORT');
+        deepenBtn.disabled = s.ui.server !== 'up' || noDiscogs;
+        deepenBtn.title = noDiscogs ? text(discogs.malformed ? 'S-DEEPEN-MALFORMED' : 'S-DEEPEN-NOTOKEN') : text('S-DEEPEN-BTN');
+      }
+    }
     rerun.hidden = !terminal(step) || ['failed', 'stopped'].includes(step.status) && !picks.length ||
       KEY_ERRORS.has(step.error?.code) && !selectors.cosineKey(s).usable;
     rerun.textContent = remaining ? text('S-E-RERUN-WAIT', {s: remaining}) : 'Re-run';
@@ -356,13 +378,24 @@ function mountList(root, {store, h, text, clock}, slim) {
       }), ...(hiddenLine ? [h('p', {className: 'steplist-hidden'}, hiddenLine)] : []));
     }
     progress.hidden = complete;
-    const nearTarget = step.batches.find((batch) => batch.hop === 0)?.target_count || 25;
-    const inFurther = step.further && (step.batches.some((batch) => batch.hop === 1) || picks.length >= nearTarget);
-    const resolving = !complete && ['label', 'artist', 'person'].includes(step.move) &&
+    const isDeepen = !!step.context?.deepen;
+    const nearBatch = step.batches.find((batch) => batch.hop === 0);
+    const nearTarget = nearBatch?.target_count || 25;
+    const nearExpected = nearBatch?.admitted_count ?? nearTarget;
+    const furtherTarget = step.batches.find((batch) => batch.hop === 1)?.target_count || 25;
+    const furtherPicks = picks.filter((pick) => pick.batch === 1).length;
+    const inFurther = isDeepen || (step.further && (
+      step.batches.some((batch) => batch.hop === 1) ||
+      (nearBatch && picks.length >= nearExpected) ||
+      picks.length >= nearTarget
+    ));
+    const resolving = !complete && !isDeepen && ['label', 'artist', 'person'].includes(step.move) &&
       !step.note.some((note) => note.code === 'S-HDR-PROGRESS');
-    progressText.textContent = text(waiting ? 'S-HDR-WAITING' : resolving ? 'S-HDR-RESOLVING' : 'S-HDR-PROGRESS',
-      {name: step.origins[0].name, i: picks.length, n: nearTarget, further: inFurther});
-    const target = step.further ? nearTarget + 25 : nearTarget;
+    progressText.textContent = waiting ? text('S-HDR-WAITING') :
+      resolving ? text('S-HDR-RESOLVING', {name: step.origins[0].name}) :
+      inFurther ? (furtherPicks > 0 ? text('S-HDR-PROGRESS-DEEPEN', {i: furtherPicks, n: furtherTarget}) : text('S-HDR-PROGRESS-DEEPEN-WAIT')) :
+      text('S-HDR-PROGRESS', {name: step.origins[0].name, i: picks.length, n: nearTarget, further: false});
+    const target = isDeepen ? furtherTarget : step.further ? nearTarget + furtherTarget : nearTarget;
     const received = resolving ? 0 : picks.length;
     progressBar.setAttribute('aria-label', progressText.textContent);
     progressBar.setAttribute('aria-valuemax', String(target));
@@ -384,13 +417,16 @@ function mountList(root, {store, h, text, clock}, slim) {
   }
   function renderBody(step, picks, s, remaining) {
     const key = selectors.cosineKey(s);
-    const signature = JSON.stringify([step.status, step.error, picks.length, remaining, s.ui.server, step.note,
-      s.ui.settings?.discogs_token, key.state]);
+    const discogs = selectors.discogsToken(s);
+    const deepened = selectors.deepenedChild(s, step.id);
+    const canDeepen = selectors.canDeepen(s, step);
+    const signature = JSON.stringify([step.status, step.further, canDeepen, step.error, picks.length, remaining, s.ui.server, step.note,
+      discogs.known, discogs.usable, discogs.malformed, deepened?.id, deepened?.number, key.state]);
     if (signature === bodySignature || slim) return;
     bodySignature = signature;
     body.replaceChildren();
     if (step.status === 'failed' || step.status === 'stopped') {
-      const failed = step.status === 'failed', code = failed ? step.error?.code : null, n = step.further ? 50 : 25;
+      const failed = step.status === 'failed', code = failed ? step.error?.code : null, n = step.context?.deepen ? 25 : step.further ? 50 : 25;
       // A key refused after some picks were saved: the step stopped early, and Re-run (not Retry) runs it again.
       const line = !failed ? text('S-E-STOPPED', {i: picks.length, n}) : code === 'cosine_key_rejected' && picks.length ?
         '! ' + text('S-E-KEY-PARTIAL', {i: picks.length, n}) : '! ' + step.error.message;
@@ -406,12 +442,33 @@ function mountList(root, {store, h, text, clock}, slim) {
         retry ? text('S-E-RETRY') : 'Re-run', {disabled: !!remaining || s.ui.server !== 'up'}));
       return;
     }
-    if (step.status !== 'done' || picks.length || step.note.some((note) => note.code === 'S-N-NONE')) return;
+    if (step.status !== 'done' || step.note.some((note) => note.code === 'S-N-NONE')) return;
+    const noDiscogs = discogs.known && !discogs.usable;
+    if (picks.length) {
+      if (!canDeepen) return;
+      if (deepened) {
+        body.append(h('div', {className: 'steplist-deepen steplist-deepen--done'},
+          h('p', {className: 'steplist-deepen-desc'}, text('S-DEEPEN-DONE', {n: deepened.number})),
+          button('open-step', text('S-DEEPEN-OPEN', {n: deepened.number}), {'data-step-id': deepened.id})));
+      } else if (noDiscogs) {
+        body.append(h('div', {className: 'steplist-deepen steplist-deepen--notoken'},
+          h('div', {className: 'steplist-deepen-actions'},
+            button('deepen', text('S-DEEPEN-BTN'), {disabled: true}),
+            button('setup', text('S-E-CONNECT-DISCOGS'))),
+          h('p', {className: 'steplist-deepen-desc steplist-deepen-warn'},
+            text(discogs.malformed ? 'S-DEEPEN-MALFORMED' : 'S-DEEPEN-NOTOKEN'))));
+      } else {
+        body.append(h('div', {className: 'steplist-deepen'},
+          button('deepen', text('S-DEEPEN-BTN'), {className: 'btn btn--small btn--go', disabled: s.ui.server !== 'up'}),
+          h('p', {className: 'steplist-deepen-desc'}, text('S-DEEPEN-DESC'))));
+      }
+      return;
+    }
     const source = emptySource(step, s);
     const choices = source ? selectors.moveChoices(s, source, {sourceStepId: source.source_step_id || step.id})
       .filter((choice) => !choice.disabled_reason && choice.move !== step.move) : [];
     const alternatives = [];
-    if (!step.further && source) alternatives.push({action: 'further', label: text('S-E-EMPTY-BTN-FURTHER')});
+    if (canDeepen && !deepened) alternatives.push({action: 'further', label: text('S-E-EMPTY-BTN-FURTHER'), disabled: noDiscogs});
     for (const move of ['artist', 'track', 'label', 'person']) {
       if (alternatives.length === 2) break;
       if (choices.some((choice) => choice.move === move)) alternatives.push({action: 'alternative', move,
@@ -422,7 +479,8 @@ function mountList(root, {store, h, text, clock}, slim) {
       'alt 1': alternatives[0].label.toLowerCase(), 'alt 2': alternatives[1].label.toLowerCase()})));
     else body.append(h('p', {}, 'Nothing came back for this move.'));
     for (const option of alternatives) body.append(button(option.action, option.label,
-      {'data-move': option.move, disabled: option.action !== 'seed' && s.ui.server !== 'up'}));
+      {'data-move': option.move, disabled: option.disabled || (option.action !== 'seed' && s.ui.server !== 'up')}));
+    if (noDiscogs && canDeepen) body.append(button('setup', text('S-E-CONNECT-DISCOGS')));
   }
   function render(s) {
     const step = selectors.viewedStep(s);
@@ -455,6 +513,9 @@ function mountList(root, {store, h, text, clock}, slim) {
     desired.forEach((node, i) => { if (list.children[i] !== node) list.insertBefore(node, list.children[i] || null); });
     const retained = new Set(desired);
     for (const node of [...list.children]) if (!retained.has(node)) node.remove();
+    furtherLabel.textContent = step.context?.deepen
+      ? text('S-ROW-DIVIDER-DEEPEN', {p: s.steps.byId[step.parent_id]?.number || ''})
+      : text('S-ROW-DIVIDER');
     furtherCount.textContent = !complete ? text('S-ROW-DIVIDER-RUN', {i: picks.filter((pick) => pick.batch === 1).length}) : '';
     goneLabel.textContent = text('S-ROW-GONE-DIVIDER', {c: gone.length, n: s.steps.byId[step.rerun_of]?.number || ''});
     const remaining = retrySeconds(step);

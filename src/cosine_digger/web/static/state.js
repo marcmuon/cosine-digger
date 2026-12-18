@@ -286,6 +286,26 @@ export const selectors = {
     const key = selectors.cosineKey(s);
     return key.known && !key.usable && s.ui.settings?.has_digs === false && !s.digs.order.length;
   },
+  discogsToken(s) {
+    const token = s.ui.settings?.discogs_token;
+    if (!token) return {known: false, set: false, malformed: false, usable: false};
+    return {...token, known: true, usable: !!token.set && !token.malformed};
+  },
+  deepenedChild(s, stepId) {
+    const step = s.steps.byId[stepId];
+    if (!step) return null;
+    const loaded = (s.steps.byDig[step.dig_id] || []).map((id) => s.steps.byId[id])
+      .find((child) => child && child.parent_id === stepId && child.context?.deepen && !child.rerun_of);
+    if (loaded) return {id: loaded.id, number: loaded.number};
+    const saved = step.deepen_steps?.[0];
+    return saved ? {id: saved.step_id, number: saved.number} : null;
+  },
+  canDeepen(s, step) {
+    if (!step || step.status !== 'done' || step.further) return false;
+    if (step.note?.some((note) => note.code === 'S-N-NONE')) return false;
+    return selectors.orderedPicks(s, step.id).length > 0 ||
+      (step.origins || []).some((origin) => (origin.resolved_tracks?.length || 0) > 0);
+  },
   hasLibrary: (s) => (s.ui.enrichment?.overview?.total_tracks || 0) > 0,
 };
 
@@ -298,7 +318,7 @@ function initialState() {
     ui: {route: baseRoute(), selectionByStep: {}, scrollByStep: {}, lastStepByDig: {}, lastDigRoute: null,
       hover: null, focusRegion: 'search', menu: null, sheet: false, toast: null, announcement: null,
       expandedBranches: [], keptOpenByDig: {}, trailRail: false, switcher: false,
-      search: {query: '', chips: [], generation: 0, library: [], cosine: [], pending: {library: false, cosine: false},
+      search: {query: '', chips: [], further: false, generation: 0, library: [], cosine: [], pending: {library: false, cosine: false},
         highlight: -1, highlightMoved: false, resultsOpen: false, hint: null, note: null, blocked: null, submitting: false},
       // Where the key screen returns once cosine.club accepts a key, and the query to run again then.
       connect: {origin: null, query: '', focus: null}, server: 'connecting', routeGeneration: 0,
@@ -583,7 +603,7 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
       for (const summary of steps) {
         const previous = draft.steps.byId[summary.id];
         if (previous?.current_job_id === summary.current_job_id) draft.steps.byId[summary.id] = {...copy(summary), ...previous};
-        else if (!previous) draft.steps.byId[summary.id] = {...copy(summary), hubs: [], batches: [], diff: null, also_in: {}, rerun_steps: []};
+        else if (!previous) draft.steps.byId[summary.id] = {...copy(summary), hubs: [], batches: [], diff: null, also_in: {}, rerun_steps: [], deepen_steps: []};
       }
       draft.steps.byDig[dig.id] = unique([...(draft.steps.byDig[dig.id] || []), ...steps.map((step) => step.id)])
         .sort((a, b) => draft.steps.byId[a].number - draft.steps.byId[b].number);
@@ -714,7 +734,7 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
           const step = draft.steps.byId[result.step_id];
           if (!result.created && !body.retry_step_id) toast(draft, 'S-T-DUPMOVE', {n: step.number});
           else announce(draft, 'S-AN-STEP-START', {n: step.number, sentence: step.header});
-          if (root) draft.ui.search.chips = [];
+          if (root) { draft.ui.search.chips = []; draft.ui.search.further = false; }
         });
       }
       acceptedOperations.delete(operation);
@@ -881,7 +901,7 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
         const current = draft.steps.byId[stepId];
         draft.steps.byId[stepId] = {...copy(snapshot.step), current_job_id: job.id, hubs: copy(snapshot.hubs),
           batches: copy(snapshot.batches), diff: copy(snapshot.diff), also_in: copy(live.also_in || {}),
-          rerun_steps: copy(live.rerun_steps || [])};
+          rerun_steps: copy(live.rerun_steps || []), deepen_steps: copy(live.deepen_steps || [])};
         draft.steps.jobs[job.id] = {...draft.steps.jobs[job.id], ...copy(job), step_id: stepId, last_seq: job.cursor};
         draft.steps.lastSeq[job.id] = job.cursor;
         (draft.steps.byDig[snapshot.step.dig_id] ??= []);
@@ -937,7 +957,8 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
             break;
           case 'batch':
             if (!current.batches.some((batch) => batch.hop === event.hop)) current.batches.push({hop: event.hop,
-              start_rank: event.start_rank, target_count: event.target_count, label: event.label, count: 0});
+              start_rank: event.start_rank, target_count: event.target_count,
+              admitted_count: event.admitted_count ?? null, label: event.label, count: 0});
             break;
           case 'facts': {
             const pick = selectors.orderedPicks(draft, stepId).find((item) => item.rank === event.rank);
@@ -1031,9 +1052,15 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
       return openRoute({page: 'dig', digId: current.digId, stepId: current.stepId,
         sel: `track:${current.trackKey}`, view: state.ui.route.view});
     },
-    openNewDig({chips} = {}) {
-      if (chips) commit((draft) => { draft.ui.search.chips = copy(chips.slice(0, 10)); });
+    openNewDig({chips, further} = {}) {
+      if (chips || typeof further === 'boolean') commit((draft) => {
+        if (chips) draft.ui.search.chips = copy(chips.slice(0, 10));
+        if (typeof further === 'boolean') draft.ui.search.further = further;
+      });
       return openRoute(baseRoute());
+    },
+    setSearchFurther(further) {
+      commit((draft) => { draft.ui.search.further = !!further; }, ['ui.search']);
     },
     startDirectDig(points) {
       if (!Array.isArray(points) || !points.length) return Promise.resolve(null);
@@ -1135,8 +1162,10 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
         return Promise.resolve(null);
       }
       const chips = copy(state.ui.search.chips);
+      const discogs = selectors.discogsToken(state);
+      const further = !!state.ui.search.further && (!discogs.known || discogs.usable);
       commit((draft) => { draft.ui.search.blocked = null; draft.ui.search.submitting = true; });
-      rootPending = submit('/api/digs', {seeds: chips}, {root: true}).finally(() => {
+      rootPending = submit('/api/digs', further ? {seeds: chips, further: true} : {seeds: chips}, {root: true}).finally(() => {
         rootPending = null; commit((draft) => { draft.ui.search.submitting = false; });
       });
       return rootPending;
@@ -1259,13 +1288,33 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
       for (const [key, value] of Object.entries({scope, requested_count, rerun_of, retry_step_id})) if (value != null) body[key] = value;
       return submit('/api/steps', body);
     },
-    soundsLikeKeeps({scope = 'step'} = {}) {
+    soundsLikeKeeps({scope = 'step', further = false} = {}) {
       const parent = selectors.viewedStep(state);
       if (!parent) return;
       const eligible = scope === 'dig' ? selectors.keepsForDig(state, parent.dig_id) : selectors.keepsForStep(state, parent.id);
       if (!eligible.length) return actions.showToast(scope === 'dig' ? 'S-T-NOKEEPS-DIG' : 'S-T-NOKEEPS-STEP');
       return actions.startMove({parentStepId: parent.id, origins: eligible.slice(0, 10).map(pickPoint), move: 'these',
-        further: false, scope, requested_count: eligible.length});
+        further: !!further, scope, requested_count: eligible.length});
+    },
+    deepenStep(stepId) {
+      const step = state.steps.byId[stepId];
+      if (!selectors.canDeepen(state, step)) return Promise.resolve(null);
+      const existing = selectors.deepenedChild(state, stepId);
+      if (existing) {
+        return openRoute({page: 'dig', digId: step.dig_id, stepId: existing.id, view: state.ui.route.view});
+      }
+      const discogs = selectors.discogsToken(state);
+      if (discogs.known && !discogs.usable) {
+        actions.showToast(null, {}, {
+          message: discogs.malformed
+            ? 'Go deeper via Discogs needs a valid Discogs token — paste it again in Setup.'
+            : 'Go deeper via Discogs needs a Discogs token. Add one in Setup.',
+          error: true,
+          link: {href: '#setup', id: 'S-E-CONNECT-DISCOGS'},
+        });
+        return Promise.resolve(null);
+      }
+      return submit(`/api/steps/${encode(stepId)}/deepen`, {});
     },
     rerun(stepId) {
       const step = state.steps.byId[stepId];

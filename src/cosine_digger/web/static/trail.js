@@ -206,11 +206,14 @@ export function mountTrail(root, {store, h, text, safeUrl, mounts}) {
       } else {
         const step = row.step, counts = row.counts || {picks: 0, kept: 0, passed: 0};
         const playing = row.playing && s.player.state !== 'idle';
-        const label = !step.parent_id ? text(step.origins.length > 1 ? 'S-TR-ROOT-N' : 'S-TR-ROOT-1', {n: step.origins.length}) :
+        const isDeepen = !!step.context?.deepen;
+        const parentNumber = s.steps.byId[step.parent_id]?.number || '';
+        const label = isDeepen ? `Deeper from step ${parentNumber}` :
+          !step.parent_id ? text(step.origins.length > 1 ? 'S-TR-ROOT-N' : 'S-TR-ROOT-1', {n: step.origins.length}) :
           step.move === 'these' ? text('S-TR-THESE', {k: step.origins.length}) :
             step.origins[0]?.title || step.origins[0]?.name || step.header;
-        const kind = step.move === 'these' ? 'keeps' : step.move === 'seed' ? 'track' : step.move;
-        const target = step.further ? 50 : 25;
+        const kind = isDeepen ? 'discogs' : step.move === 'these' ? 'keeps' : step.move === 'seed' ? 'track' : step.move;
+        const target = isDeepen ? 25 : step.further ? 50 : 25;
         const status = step.status === 'failed' ? text('S-HDR-TAG-FAILED') : step.status === 'stopped' ? text('S-HDR-TAG-STOPPED') :
           row.picksComplete ? String(counts.picks) : `~ ${counts.picks}/${target}`;
         r.number.textContent = (row.depth > 4 ? '↳' : '') + step.number;

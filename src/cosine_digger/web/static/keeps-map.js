@@ -424,7 +424,12 @@ export function mountKeepsMap(root, shell) {
       title: 'Start a new dig with these keeps as seeds',
       label: chosen.length === 1 ? 'Dig from this keep →' : chosen.length ? `Dig from these ${chosen.length} keeps →` :
         'Dig from these keeps →',
-      run: () => store.actions.openNewDig({chips: chosen.map((keep) => keep.point).filter(Boolean)})});
+      run: () => store.actions.openNewDig({chips: chosen.map((keep) => keep.point).filter(Boolean), further: false})});
+    const goDeep = chosen.length ? actionButton(h, store, {className: 'btn btn--small kmap-seeds__deep',
+      attrs: {'data-action': 'dig-keeps-deep'},
+      title: 'Open New Dig preselected to Deep (+25 Discogs label/artist/credit branches)',
+      label: 'Deep dig →',
+      run: () => store.actions.openNewDig({chips: chosen.map((keep) => keep.point).filter(Boolean), further: true})}) : null;
     keepFocus(inspector.foot, () => inspector.foot.replaceChildren(
       h('div', {className: 'kmap-seeds__head'},
         h('span', {className: 'kmap-seeds__title'}, 'Seeds for a new dig'),
@@ -436,7 +441,7 @@ export function mountKeepsMap(root, shell) {
         h('p', {className: 'kmap-seeds__hint'}, 'Shift-click keeps on the map, or tick them in the list, to pick seeds.'),
       h('div', {className: 'kmap-seeds__actions'},
         chosen.length ? h('button', {type: 'button', className: 'btn btn--small', onclick: () => setSeeds([])}, 'Clear') : null,
-        go)), inspector.body, '.kmap-chip');
+        goDeep, go)), inspector.body, '.kmap-chip');
   }
 
   const seedBox = (keep) => {

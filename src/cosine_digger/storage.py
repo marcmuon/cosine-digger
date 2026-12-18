@@ -920,7 +920,7 @@ def _requested_point(point: dict) -> dict:
 
 
 def _step_context(points: list[Point], move: str, parent: dict | None, supplied: dict) -> dict:
-    allowed = {"header_id", "header_params", "source_point", "source_selection_id", "these_scope", "requested_count"}
+    allowed = {"header_id", "header_params", "source_point", "source_selection_id", "these_scope", "requested_count", "deepen"}
     if supplied.keys() - allowed:
         raise ValueError("unknown step context fields")
     scope = supplied.get("these_scope")
@@ -943,7 +943,7 @@ def _step_context(points: list[Point], move: str, parent: dict | None, supplied:
         params = {move.title(): points[0].name}
     source = None
     if parent:
-        if move == "these":
+        if move == "these" or supplied.get("deepen"):
             source = json.loads(parent["origins"])[0] | {"source_step_id": parent["id"], "source_rank": None}
         else:
             source = points[0].to_dict()
@@ -977,10 +977,13 @@ def create_dig(conn: sqlite3.Connection, seeds: list[Point | dict]) -> str:
 
 
 def move_fingerprint(*, parent_id: str | None, move: str, further: bool,
-                     origins: list[Point], these_scope: str | None = None) -> str:
+                     origins: list[Point], these_scope: str | None = None,
+                     deepen: bool = False) -> str:
     ids = [point.point_id for point in origins]
     body = {"parent_id": parent_id, "move": move, "further": further,
             "origin_point_ids": sorted(ids) if move == "these" else ids, "these_scope": these_scope}
+    if deepen:
+        body["deepen"] = True
     return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
 
 
@@ -1087,21 +1090,31 @@ def create_step(conn: sqlite3.Connection, *, dig_id: str, parent_id: str | None,
         if context is None:
             context = json.loads(original["context"])
     context = dict(context or {})
+    deepen = bool(context.get("deepen"))
+    if deepen:
+        if parent is None or not further:
+            raise ValueError("deepen requires a parent step and further=True")
+        if not original and (parent["status"] != "done" or bool(parent["further"])
+                             or json.loads(parent["context"]).get("deepen")):
+            raise ValueError("deepen requires a completed near-only step")
+        if ([_requested_point(p) for p in json.loads(parent["origins"])] !=
+                [_requested_point(p.to_dict()) for p in points]):
+            raise ValueError("deepen origins must match the parent step")
     scope = context.get("these_scope")
     if scope not in (None, "step", "dig") or (move == "these" and scope is None):
         raise ValueError("invalid these scope")
     if move != "these" and scope is not None:
         raise ValueError("these scope applies only to keeps")
-    if (parent is None) != (move == "seed"):
+    if not deepen and (parent is None) != (move == "seed"):
         raise ValueError("seed moves are roots; other moves require a parent")
     context = _step_context(points, move, parent, context)
-    if parent:
+    if parent and not deepen:
         for point in points:
             validate_point_source(conn, parent_id=parent_id, point=point, these_scope=scope)
             if move == "these" and not original and effective_judgment(conn, point.track_key)["verdict"] != "keep":
                 raise ValueError("these origins must be effective keeps")
     fingerprint = move_fingerprint(parent_id=parent_id, move=move, further=further,
-                                   origins=points, these_scope=scope)
+                                   origins=points, these_scope=scope, deepen=deepen)
     if original and fingerprint != original["fingerprint"]:
         raise ValueError("re-run or Retry scope must match the original")
     if not original:
@@ -1365,7 +1378,9 @@ def append_slice_event(conn: sqlite3.Connection, job_id: str, event: str, data: 
             conn, "SELECT payload FROM slice_events WHERE job_id=? AND event='batch' ORDER BY seq", (job_id,)
         )]
         count = conn.execute("SELECT COUNT(*) FROM step_picks WHERE step_id=?", (step["id"],)).fetchone()[0]
-        if (step["picks_done_at"] or hop != len(prior) or hop > int(step["further"])
+        deepen = bool(json.loads(step["context"]).get("deepen"))
+        expected_hop = 1 if deepen else len(prior)
+        if (step["picks_done_at"] or (deepen and prior) or hop != expected_hop or hop > int(step["further"])
                 or start != count + 1 or data["label"] != ("near" if hop == 0 else "further")):
             raise ValueError("invalid or repeated batch boundary")
         # Pre-O14 writers can omit the floor and use the full score range.
@@ -1374,8 +1389,11 @@ def append_slice_event(conn: sqlite3.Connection, job_id: str, event: str, data: 
         if floor is not None and (type(floor) not in (int, float) or not math.isfinite(floor)
                                   or not 0 <= floor <= 1):
             raise ValueError("score_floor must be null or finite and between zero and one")
+        incoming_count = data.get("count")
         data = {"hop": hop, "start_rank": start, "target_count": target, "label": data["label"],
                 "score_floor": floor}
+        if incoming_count is not None:
+            data["admitted_count"] = _positive_int(incoming_count, "count", minimum=0)
     elif event == "note":
         if data.get("phase") not in ("resolve", "near", "further", "facts", "waiting", "enrichment"):
             raise ValueError("invalid note phase")
@@ -1588,6 +1606,9 @@ def _slice_read(conn: sqlite3.Connection) -> Iterator[None]:
 
 
 def _step_header(conn: sqlite3.Connection, step: dict) -> str:
+    if step["context"].get("deepen") and step.get("parent_id"):
+        parent = _step(conn, step["parent_id"])
+        return f"Deeper via Discogs from step {parent['number']}"
     points, move = step["origins"], step["move"]
     name = _display_name(points[0])
     if move == "seed" and len(points) > 1:
@@ -1658,6 +1679,11 @@ def get_step_snapshot(conn: sqlite3.Connection, step_id: str) -> dict:
                                      for appearance in appearances if appearance["step_id"] not in (step_id, row["rerun_of"])]
         live["rerun_steps"] = [{"step_id": sibling["id"], "number": sibling["number"]}
                                for sibling in _rows(conn, "SELECT id,number FROM steps WHERE rerun_of=? ORDER BY number", (step_id,))]
+        live["deepen_steps"] = [
+            {"step_id": child["id"], "number": child["number"]}
+            for child in _rows(conn, "SELECT id,number,context FROM steps WHERE parent_id=? AND rerun_of IS NULL ORDER BY number", (step_id,))
+            if json.loads(child["context"]).get("deepen")
+        ]
         return {"snapshot": {"step": step, "picks": picks, "hubs": hubs, "batches": batches, "diff": diff},
                 "live": live, "job": {"id": job["id"], "state": job["state"], "attempt": job["attempt"], "cursor": job["last_seq"]}}
 
