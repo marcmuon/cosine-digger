@@ -21,7 +21,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 
@@ -54,13 +54,32 @@ class Recipe:
     chain_share: float      # share of the stream from the label/artist hop
     exa_queries: int
     deep: bool              # follow labels and artists one hop (Discogs)
+    bridge_cap: int = 0
+    keep_quota: int = 0
+    explore_share: float = EXPLORE_SHARE
+    min_similarity: float | None = None
+    max_per_anchor: int = 0
+    chain_anchors: int = 8
+    chain_branches: int = 4
+    chain_limit_per_seed: int = 40
+    chain_max_discogs_calls: int = 60
 
 
 RECIPES = {
-    "daily": Recipe(anchors=10, per_anchor=60, max_per_artist=1, max_per_label=3,
-                    fresh_share=0.2, chain_share=0.0, exa_queries=3, deep=False),
-    "weekly": Recipe(anchors=24, per_anchor=80, max_per_artist=2, max_per_label=5,
-                     fresh_share=0.15, chain_share=0.3, exa_queries=6, deep=True),
+    "daily": Recipe(
+        anchors=10, per_anchor=60, max_per_artist=1, max_per_label=3,
+        fresh_share=0.10, chain_share=0.25, exa_queries=2, deep=True,
+        bridge_cap=2, keep_quota=5, explore_share=0.10, min_similarity=0.72,
+        max_per_anchor=3, chain_anchors=4, chain_branches=2,
+        chain_limit_per_seed=30, chain_max_discogs_calls=20,
+    ),
+    "weekly": Recipe(
+        anchors=24, per_anchor=80, max_per_artist=2, max_per_label=5,
+        fresh_share=0.10, chain_share=0.40, exa_queries=5, deep=True,
+        bridge_cap=4, keep_quota=10, explore_share=0.17, min_similarity=0.68,
+        max_per_anchor=4, chain_anchors=10, chain_branches=5,
+        chain_limit_per_seed=40, chain_max_discogs_calls=80,
+    ),
 }
 
 
@@ -70,13 +89,19 @@ class PlaylistError(Exception):
 
 @dataclass
 class PlanTrack(Pick):
-    source: str = "similar"         # similar | chain | fresh
+    source: str = "similar"         # similar | chain | fresh | bridge
     label: str | None = None
     source_url: str | None = None
+    max_sim: float | None = None
 
     def to_dict(self, *, youtube_target: str | None = None) -> dict[str, Any]:
         out = super().to_dict(youtube_target=youtube_target)
-        out.update(source=self.source, label=self.label, source_url=self.source_url)
+        out.update(
+            source=self.source,
+            label=self.label,
+            source_url=self.source_url,
+            max_sim=round(self.max_sim, 4) if self.max_sim is not None else None,
+        )
         return out
 
 
@@ -133,7 +158,14 @@ class Exclusions:
         return reason
 
 
-def load_exclusions(conn: sqlite3.Connection, profile: Profile, *, scope: str = "legacy") -> Exclusions:
+def load_exclusions(
+    conn: sqlite3.Connection,
+    profile: Profile,
+    *,
+    scope: str = "legacy",
+    served_cooldown_days: int | None = None,
+    now: datetime | None = None,
+) -> Exclusions:
     """Keep recording ledgers independent of taste weights.
 
     The default retains CLI behavior, including historical passes. Slice and
@@ -150,9 +182,23 @@ def load_exclusions(conn: sqlite3.Connection, profile: Profile, *, scope: str = 
             ex.owned_ids.add(track_id)
         if artist and title:
             ex.owned_keys.add(_key(artist, title))
-    ex.served_ids = storage.served_keys(conn)
-    ex.served_keys = {_key(a, t) for a, t in conn.execute(
-        "SELECT artist, title FROM served_ledger WHERE artist IS NOT NULL AND title IS NOT NULL")}
+    served_since = None
+    if served_cooldown_days:
+        ref = now or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        served_since = (ref - timedelta(days=served_cooldown_days)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    ex.served_ids = storage.served_keys(conn, since=served_since)
+    if served_since is None:
+        served_rows = conn.execute(
+            "SELECT artist, title FROM served_ledger WHERE artist IS NOT NULL AND title IS NOT NULL"
+        )
+    else:
+        served_rows = conn.execute(
+            "SELECT artist, title FROM served_ledger WHERE artist IS NOT NULL AND title IS NOT NULL AND served_at >= ?",
+            (served_since,),
+        )
+    ex.served_keys = {_key(a, t) for a, t in served_rows}
     for kind, value in conn.execute("SELECT lead_type, lead_value FROM muted_leads"):
         target = ex.muted_labels if kind.lower() == "label" else ex.muted_artists
         target.add(normalize_artist(value))
@@ -379,52 +425,227 @@ def _label_of(via: str) -> str | None:
     return parsed[1] if parsed and parsed[0] == "label" else None
 
 
+def _weighted_order(anchors: list[Anchor], rng: random.Random,
+                    recent_keys: set[tuple[str, str]] | None = None) -> list[Anchor]:
+    """One anchor per artist in Efraimidis-Spirakis weighted order with optional
+    0.5x cooldown on anchors used in recent runs."""
+    pool: dict[str, Anchor] = {}
+    for anchor in sorted(anchors, key=lambda a: -a.weight):
+        pool.setdefault(normalize_artist(anchor.artist), anchor)
+    ranked = list(pool.values())
+
+    def eff_weight(a: Anchor) -> float:
+        w = max(float(a.weight), 1e-6)
+        if recent_keys:
+            key = (normalize_artist(a.artist), " ".join(a.title.casefold().split()))
+            if key in recent_keys:
+                w *= 0.5
+        return w
+
+    return sorted(ranked, key=lambda a: rng.random() ** (1.0 / eff_weight(a)), reverse=True)
+
+
+def choose_anchors_stratified(
+    profile: Profile,
+    n: int,
+    rng: random.Random,
+    client: CosineClient,
+    conn: sqlite3.Connection,
+    *,
+    keep_quota: int = 0,
+    explore_share: float = EXPLORE_SHARE,
+    recent_anchor_keys: set[tuple[str, str]] | None = None,
+    discogs_client=None,
+) -> tuple[list[Anchor], dict[str, str], dict[int, str], dict[int, list[str]]]:
+    """Stratified anchor selection with Keep/main-library/explore quotas and
+    3-run rotation cooldown.
+
+    Returns ``(picked_anchors, seed_labels, anchor_tiers, anchor_seed_ids)``
+    where ``anchor_tiers`` maps ``id(anchor) -> 'keep' | 'main' | 'explore'``
+    and ``anchor_seed_ids`` maps ``id(anchor) -> list[cosine_track_id]``.
+    """
+    positive = [a for a in profile.anchors if a.weight > 0]
+    keep_pool = [a for a in positive if a.source == "save"]
+    lib_pool = [a for a in positive if a.source != "save"]
+
+    keep_ordered = _weighted_order(keep_pool, rng, recent_anchor_keys)
+    # Build library pool with main + lighter-half explore candidates.
+    lib_by_artist: dict[str, Anchor] = {}
+    for a in sorted(lib_pool, key=lambda x: -x.weight):
+        lib_by_artist.setdefault(normalize_artist(a.artist), a)
+    lib_ranked = list(lib_by_artist.values())
+    lib_ordered = _weighted_order(lib_ranked, rng, recent_anchor_keys)
+
+    keep_candidates = keep_ordered[:max(keep_quota * 3, keep_quota)] if keep_quota > 0 else []
+    n_lib_pool = min(len(lib_ranked), max(3 * n - len(keep_candidates), n))
+    n_lib_explore = max(1, round(n_lib_pool * explore_share)) if len(lib_ranked) >= 4 and explore_share > 0 else 0
+    lib_main_cands = lib_ordered[:max(0, n_lib_pool - n_lib_explore)]
+    lib_main_set = {id(a) for a in lib_main_cands}
+    lib_rest = [a for a in lib_ranked if id(a) not in lib_main_set]
+    lighter = lib_rest[len(lib_rest) // 2:] or lib_rest
+    lib_explore_cands = rng.sample(lighter, min(n_lib_explore, len(lighter))) if n_lib_explore > 0 else []
+
+    # Deduplicate across Keep and Library by artist while preserving Keep priority.
+    pool: list[Anchor] = []
+    seen_artists: set[str] = set()
+    tier_of: dict[int, str] = {}
+    for tier, group in (("keep", keep_candidates), ("main", lib_main_cands), ("explore", lib_explore_cands)):
+        for anchor in group:
+            akey = normalize_artist(anchor.artist)
+            if akey in seen_artists:
+                continue
+            seen_artists.add(akey)
+            pool.append(anchor)
+            tier_of[id(anchor)] = tier
+
+    resolved = resolve_anchors(pool, client, conn, discogs_client=discogs_client)
+    missing = [i for i, ids in enumerate(resolved) if not ids]
+    by_artist = set()
+    fallbacks, down = artist_fallbacks([pool[i] for i in missing], client, conn)
+    for i, ids in zip(missing, fallbacks):
+        if ids:
+            resolved[i] = ids
+            by_artist.add(id(pool[i]))
+    ok = [(anchor, ids) for anchor, ids in zip(pool, resolved) if ids]
+    if down and not ok:
+        raise PlaylistError(f"{_seeds.UNAVAILABLE_NOTE} while resolving your anchors; try again in a minute.")
+
+    ok_keeps = [x for x in ok if tier_of.get(id(x[0])) == "keep"]
+    ok_main = [x for x in ok if tier_of.get(id(x[0])) == "main"]
+    ok_explore = [x for x in ok if tier_of.get(id(x[0])) == "explore"]
+
+    want_keeps = min(keep_quota, len(ok_keeps))
+    want_explore = min(round(n * explore_share), len(ok_explore)) if ok_explore else 0
+    want_main = max(0, n - want_keeps - want_explore)
+
+    picked: list[tuple[Anchor, list[str]]] = []
+    picked.extend(ok_keeps[:want_keeps])
+    picked.extend(ok_main[:want_main])
+    picked.extend(ok_explore[:want_explore])
+    # Fill any remaining shortfall (e.g. if main was smaller than want_main) from remaining ok entries.
+    picked_ids = {id(a) for a, _ in picked}
+    for item in ok_main + ok_keeps + ok_explore:
+        if len(picked) >= n:
+            break
+        if id(item[0]) not in picked_ids:
+            picked.append(item)
+            picked_ids.add(id(item[0]))
+
+    seed_labels = {
+        tid: a.artist if id(a) in by_artist else f"{a.artist} - {a.title}"
+        for a, ids in picked for tid in ids
+    }
+    anchor_tiers = {id(a): tier_of.get(id(a), "main") for a, _ in picked}
+    anchor_seed_ids = {id(a): list(ids) for a, ids in picked}
+    return [a for a, _ in picked], seed_labels, anchor_tiers, anchor_seed_ids
+
+
+class _CachedSimilarClient:
+    """In-run memoizer around ``client.similar`` so fallback and chain_dig
+    reuse already-fetched neighbor lists without duplicate HTTP calls."""
+
+    def __init__(self, client: CosineClient):
+        self._client = client
+        self._cache: dict[tuple, Any] = {}
+        self._lock = threading.Lock()
+
+    def similar(self, track_id: str, limit: int = 100, **filters):
+        key = (track_id, limit, tuple(sorted(filters.items())))
+        with self._lock:
+            if key in self._cache:
+                return self._cache[key]
+        res = self._client.similar(track_id, limit=limit, **filters)
+        with self._lock:
+            self._cache[key] = res
+        return res
+
+    def __getattr__(self, name: str):
+        return getattr(self._client, name)
+
+
 def _as_plan_tracks(ranked: list[RankedTrack], seed_labels: dict[str, str], source: str) -> list[PlanTrack]:
     out = []
     for item in ranked:
         why, matched = api.explain(item, seed_labels)
+        max_sim = max(item.seed_scores.values()) if item.seed_scores else None
         out.append(PlanTrack(track=item.track, score=item.final_score, why=why, matched_seeds=matched,
-                             via=item.via, hop=item.hop, source=source, label=_label_of(item.via)))
+                             via=item.via, hop=item.hop, source=source, label=_label_of(item.via),
+                             max_sim=max_sim))
     return out
 
 
-def _fresh_why(source_url: str, source_title: str | None = None) -> str:
+def _fresh_why(source_url: str, source_title: str | None = None, *, query: str | None = None) -> str:
     domain = urlparse(source_url or "").netloc.removeprefix("www.")
     where = f" on {domain}" if domain else ""
+    via_entity = ""
+    if query and ":" in query:
+        qkind, _, qname = query.partition(":")
+        if qkind.strip().lower() in ("artist", "label") and qname.strip():
+            via_entity = f" via {qname.strip()}"
     title = f": {source_title[:80]}" if source_title else ""
-    return f"New release spotted{where}{title}"
+    return f"New release spotted{via_entity}{where}{title}"
 
 
 def fresh_candidates(
     conn: sqlite3.Connection, profile: Profile, client: CosineClient, *,
     api_key: str | None, max_queries: int, max_finds: int, kind: str,
+    rng: random.Random | None = None, now: datetime | None = None,
 ) -> tuple[list[PlanTrack], dict]:
-    """New Exa finds (bounded per run) plus earlier finds not yet served."""
+    """New rotated Exa finds (bounded per run with 7-day entity cooldown) plus
+    recent finds from the last 60 days, preferring cosine-verified over ytmusic."""
     diagnostics: dict[str, Any] = {"skipped": "no EXA_API_KEY"} if not api_key else {}
-    if api_key:
-        from .fresh import FreshAuthError, find_fresh, save_finds
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    if api_key and max_queries > 0:
+        from .fresh import FreshAuthError, find_fresh_queries, record_fresh_query, save_finds, select_fresh_queries
 
-        try:
-            finds, diagnostics = find_fresh(
-                [e.name for e in profile.top("label", 6)], [e.name for e in profile.top("artist", 6)],
-                api_key=api_key, client=client, max_queries=max_queries, max_finds=max_finds,
-            )
-        except FreshAuthError as exc:
-            diagnostics = {"errors": [{"stage": "auth", "error": str(exc) or "Exa rejected the key"}]}
+        query_rng = rng or random.Random(f"{kind}:{ref.date().isoformat()}:fresh")
+        query_specs = select_fresh_queries(profile, conn, query_rng, max_queries=max_queries, now=ref)
+        if query_specs:
+            try:
+                tagged_finds, diagnostics = find_fresh_queries(
+                    query_specs, api_key=api_key, client=client, max_finds=max_finds,
+                )
+            except FreshAuthError as exc:
+                diagnostics = {"errors": [{"stage": "auth", "error": str(exc) or "Exa rejected the key"}]}
+            else:
+                for _, qkind, qname in query_specs:
+                    record_fresh_query(conn, qkind, qname, cooldown_days=7)
+                finds_only = [f for f, _ in tagged_finds]
+                query_map = {i: tag for i, (_, tag) in enumerate(tagged_finds)}
+                save_finds(conn, f"{kind} playlist", finds_only, query_map=query_map)
         else:
-            save_finds(conn, f"{kind} playlist", finds)
+            diagnostics = {"queries": [], "errors": [], "unresolved": [], "skipped": "all entities on cooldown"}
+
     out, seen = [], set()
-    for artist, title, track_id, video_id, source_url in conn.execute(
-            "SELECT artist, title, track_id, video_id, source_url FROM fresh_finds "
-            "WHERE video_id IS NOT NULL ORDER BY found_at DESC, id DESC LIMIT 200"):
+    # Prefer cosine-resolved (track_id IS NOT NULL) ahead of ytmusic-only guesses.
+    rows = conn.execute(
+        """SELECT artist, title, track_id, video_id, source_url, query, found_at
+           FROM fresh_finds
+           WHERE video_id IS NOT NULL
+           ORDER BY (track_id IS NOT NULL AND track_id != '') DESC, found_at DESC, id DESC
+           LIMIT 200"""
+    ).fetchall()
+    for artist, title, track_id, video_id, source_url, query, found_at in rows:
+        if found_at:
+            try:
+                parsed = datetime.fromisoformat(str(found_at).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                if parsed < (ref - timedelta(days=60)):
+                    continue
+            except ValueError:
+                # Legacy/test non-ISO timestamps (e.g. 'now') remain readable unless clearly stale.
+                pass
         key = _key(artist or "", title or "")
         if key in seen:
             continue
         seen.add(key)
         track = Track(id=track_id or f"yt:{video_id}", name=title, artist=artist, track=title,
                       video_id=video_id)
-        out.append(PlanTrack(track=track, score=0.0, why=_fresh_why(source_url), source="fresh",
-                             via="fresh", source_url=source_url))
+        out.append(PlanTrack(track=track, score=0.0, why=_fresh_why(source_url, query=query),
+                             source="fresh", via="fresh", source_url=source_url))
     return out, diagnostics
 
 
@@ -451,11 +672,12 @@ def interleave(streams: list[tuple[list[PlanTrack], float]]) -> list[PlanTrack]:
 
 
 def select(
-    stream: list[PlanTrack], size: int, recipe: Recipe, ex: Exclusions, *, fresh_cap: int,
+    stream: list[PlanTrack], size: int, recipe: Recipe, ex: Exclusions, *,
+    fresh_cap: int, bridge_cap: int = 0,
 ) -> tuple[list[PlanTrack], Counter]:
-    """Walk the merged stream, drop what must never be served, and keep artist
-    and label spread. If the caps leave the list short, relax them in stages
-    (never the exclusions)."""
+    """Walk the merged stream, drop what must never be served, and keep artist,
+    label, and per-anchor spread. If the caps leave the list short, relax them
+    in stages (never the exclusions)."""
     def ident(item: PlanTrack) -> set[str]:
         return {item.track.id, item.track.video_id or "", track_key(item.track)} - {""}
 
@@ -488,13 +710,20 @@ def select(
     chosen_ids: set[str] = set()
     duplicates: set[int] = set()
     taken: set[int] = set()
-    stages = [(recipe.max_per_artist, recipe.max_per_label),
-              (recipe.max_per_artist + 1, recipe.max_per_label * 2),
-              (size, size)]
-    for max_artist, max_label in stages:
+    anchor_cap = recipe.max_per_anchor if recipe.max_per_anchor > 0 else size
+    stages = [
+        (recipe.max_per_artist, recipe.max_per_label, anchor_cap),
+        (recipe.max_per_artist + 1, recipe.max_per_label * 2, size),
+        (size, size, size),
+    ]
+    for max_artist, max_label, max_anchor in stages:
         artists: Counter = Counter(normalize_artist(p.track.artist or "") for p in chosen)
         labels: Counter = Counter(normalize_artist(p.label) for p in chosen if p.label)
+        anchors_used: Counter = Counter(
+            p.matched_seeds[0] for p in chosen if p.source == "similar" and p.matched_seeds
+        )
         fresh = sum(1 for p in chosen if p.source == "fresh")
+        bridges = sum(1 for p in chosen if p.source == "bridge")
         for i, item in enumerate(eligible):
             if len(chosen) >= size:
                 break
@@ -505,9 +734,14 @@ def select(
                 continue
             artist = normalize_artist(item.track.artist or "")
             label = normalize_artist(item.label) if item.label else None
+            primary_anchor = item.matched_seeds[0] if item.source == "similar" and item.matched_seeds else None
             if artists[artist] >= max_artist or (label and labels[label] >= max_label):
                 continue
+            if primary_anchor and anchors_used[primary_anchor] >= max_anchor:
+                continue
             if item.source == "fresh" and fresh >= fresh_cap:
+                continue
+            if item.source == "bridge" and bridge_cap > 0 and bridges >= bridge_cap:
                 continue
             taken.add(i)
             chosen.append(item)
@@ -515,7 +749,10 @@ def select(
             artists[artist] += 1
             if label:
                 labels[label] += 1
+            if primary_anchor:
+                anchors_used[primary_anchor] += 1
             fresh += item.source == "fresh"
+            bridges += item.source == "bridge"
         if len(chosen) >= size:
             break
     if duplicates:
@@ -567,76 +804,292 @@ def plan_playlist(
     t0 = time.perf_counter()
 
     profile = build_feed_profile(conn, now=now)
-    ex = load_exclusions(conn, profile, scope="feed")
+    ex = load_exclusions(conn, profile, scope="feed",
+                         served_cooldown_days=cfg.served_cooldown_days, now=now)
     rng = random.Random(f"{kind}:{now.date().isoformat()}")
     if not any(a.weight > 0 for a in profile.anchors):
         raise PlaylistError("Your feed profile is empty: keep a track or scan a music folder.")
-    anchors, seed_labels = choose_anchors(profile, recipe.anchors, rng, client, conn,
-                                         discogs_client=discogs_client)
+    recent_anchors = storage.recent_feed_anchor_keys(conn, kind, runs=3)
+    anchors, seed_labels, anchor_tiers, anchor_seed_ids = choose_anchors_stratified(
+        profile, recipe.anchors, rng, client, conn,
+        keep_quota=recipe.keep_quota, explore_share=recipe.explore_share,
+        recent_anchor_keys=recent_anchors, discogs_client=discogs_client,
+    )
     timings["anchors_s"] = round(time.perf_counter() - t0, 2)
     if not seed_labels:
         raise PlaylistError("None of your profile's anchor tracks are on cosine.club yet; "
                             "keep a track or scan a music folder.")
     say(f"{len(anchors)} anchors from your profile")
 
+    cached_client = _CachedSimilarClient(client)
+    tier_prior = {"keep": 1.8, "main": 1.0, "explore": 0.7}
+    seed_priors = {
+        tid: tier_prior.get(anchor_tiers.get(id(a), "main"), 1.0)
+        for a in anchors
+        for tid in anchor_seed_ids.get(id(a), ())
+    }
+
     t1 = time.perf_counter()
     exclude = ex.owned_ids | ex.served_ids
     similar = _as_plan_tracks(fuse_similar_tracks(
-        list(seed_labels), client, mode="centroid", limit_per_seed=recipe.per_anchor,
+        list(seed_labels), cached_client, mode="centroid", limit_per_seed=recipe.per_anchor,
         scorer="rrf", exclude_track_ids=exclude or None, seed_groups=seed_labels,
+        dedupe_artists=False, seed_priors=seed_priors, min_similarity=recipe.min_similarity,
     ), seed_labels, "similar")
     timings["similar_s"] = round(time.perf_counter() - t1, 2)
     say(f"{len(similar)} neighbours on cosine.club")
 
     chained: list[PlanTrack] = []
-    if recipe.deep:
+    if recipe.deep and (discogs_client is not None or cfg.discogs_token):
         from .chain import chain_dig
 
         t2 = time.perf_counter()
         seed_artists = {normalize_artist(a.artist) for a in anchors}
-        ranked = chain_dig(list(seed_labels)[:8], client, hops=2, branches=4, limit_per_seed=40,
-                           max_discogs_calls=60, seed_artists=seed_artists, http_cache=http_cache,
-                           discogs_token=cfg.discogs_token, seed_groups=seed_labels,
-                           discogs_client=discogs_client)
-        chained = _as_plan_tracks([r for r in ranked if r.hop >= 1], seed_labels, "chain")
+        # Select distinct anchors for chain_dig: Keep anchors first, then highest-weight Library anchors.
+        chain_anchor_order = sorted(
+            anchors,
+            key=lambda a: (0 if anchor_tiers.get(id(a)) == "keep" else 1, -a.weight),
+        )[:recipe.chain_anchors]
+        chain_seed_ids = [
+            tid for a in chain_anchor_order for tid in anchor_seed_ids.get(id(a), ())
+        ]
+        if chain_seed_ids:
+            ranked = chain_dig(
+                chain_seed_ids, cached_client, hops=2, branches=recipe.chain_branches,
+                limit_per_seed=recipe.chain_limit_per_seed,
+                max_discogs_calls=recipe.chain_max_discogs_calls,
+                seed_artists=seed_artists, http_cache=http_cache,
+                discogs_token=cfg.discogs_token, seed_groups=seed_labels,
+                discogs_client=discogs_client, exclude_track_ids=exclude or None,
+            )
+            chained = _as_plan_tracks([r for r in ranked if r.hop >= 1], seed_labels, "chain")
         timings["chain_s"] = round(time.perf_counter() - t2, 2)
         say(f"{len(chained)} tracks one hop out through labels and artists")
 
+    bridges: list[PlanTrack] = []
+    if recipe.bridge_cap > 0:
+        from . import keep_bridges
+
+        bridges = keep_bridges.bridge_plan_tracks(conn, ex, limit=recipe.bridge_cap * 3)
+
     t3 = time.perf_counter()
-    fresh_cap = int(size * recipe.fresh_share)
-    fresh, fresh_diag = fresh_candidates(conn, profile, client, api_key=cfg.exa_api_key,
-                                         max_queries=recipe.exa_queries, max_finds=2 * fresh_cap,
-                                         kind=kind)
+    fresh_cap = max(1, int(size * recipe.fresh_share)) if (recipe.fresh_share > 0 and size >= 5) else int(size * recipe.fresh_share)
+    fresh, fresh_diag = fresh_candidates(
+        conn, profile, cached_client, api_key=cfg.exa_api_key,
+        max_queries=recipe.exa_queries, max_finds=2 * fresh_cap,
+        kind=kind, rng=rng, now=now,
+    )
     timings["fresh_s"] = round(time.perf_counter() - t3, 2)
 
-    stream = interleave([
-        (fresh, recipe.fresh_share),
-        (chained, recipe.chain_share),
-        (similar, 1.0 - recipe.fresh_share - recipe.chain_share),
-    ])
-    tracks, dropped = select(stream, size, recipe, ex, fresh_cap=fresh_cap)
-    warnings = []
+    bridge_share = (recipe.bridge_cap / max(size, 1)) if bridges and recipe.bridge_cap > 0 else 0.0
+    similar_share = max(0.05, 1.0 - recipe.fresh_share - recipe.chain_share - bridge_share)
+
+    def _pick_from(sim_pool: list[PlanTrack]) -> tuple[list[PlanTrack], Counter]:
+        stream = interleave([
+            (fresh, recipe.fresh_share),
+            (bridges, bridge_share),
+            (chained, recipe.chain_share),
+            (sim_pool, similar_share),
+        ])
+        return select(stream, size, recipe, ex, fresh_cap=fresh_cap, bridge_cap=recipe.bridge_cap)
+
+    tracks, dropped = _pick_from(similar)
+    warnings: list[str] = []
+    if len(tracks) < size and recipe.min_similarity is not None:
+        relaxed_similar = _as_plan_tracks(fuse_similar_tracks(
+            list(seed_labels), cached_client, mode="centroid", limit_per_seed=recipe.per_anchor,
+            scorer="rrf", exclude_track_ids=exclude or None, seed_groups=seed_labels,
+            dedupe_artists=False, seed_priors=seed_priors, min_similarity=None,
+        ), seed_labels, "similar")
+        relaxed_tracks, relaxed_dropped = _pick_from(relaxed_similar)
+        if len(relaxed_tracks) > len(tracks):
+            similar, tracks, dropped = relaxed_similar, relaxed_tracks, relaxed_dropped
+            warnings.append("Relaxed similarity floor to fill playlist")
     if len(tracks) < size:
         warnings.append(f"Only {len(tracks)} of {size} tracks after filtering; "
                         "keep a track or scan a music folder to widen the profile.")
     timings["total_s"] = round(time.perf_counter() - t0, 2)
+    source_counts = Counter(p.source for p in tracks)
     return {
         "kind": kind,
         "name": name or DEFAULT_NAMES[kind],
         "date": now.date().isoformat(),
         "tracks": [p.to_dict(youtube_target=cfg.youtube_target) for p in tracks],
         "checks": verify(tracks, ex),
-        "sources": {"anchors": len(anchors), "anchor_tracks": len(seed_labels),
-                    "similar": len(similar), "chain": len(chained), "fresh": len(fresh),
-                    **{f"picked_{s}": n for s, n in Counter(p.source for p in tracks).items()}},
+        "sources": {
+            "anchors": len(anchors), "anchor_tracks": len(seed_labels),
+            "similar": len(similar), "chain": len(chained),
+            "bridge": len(bridges), "fresh": len(fresh),
+            "picked_similar": source_counts.get("similar", 0),
+            "picked_chain": source_counts.get("chain", 0),
+            "picked_bridge": source_counts.get("bridge", 0),
+            "picked_fresh": source_counts.get("fresh", 0),
+        },
         "dropped": dict(dropped),
-        "anchors": [f"{a.artist} - {a.title}" for a in anchors],
+        "anchors": [
+            {
+                "artist": a.artist,
+                "title": a.title,
+                "source": "keep" if a.source == "save" else a.source,
+                "tier": anchor_tiers.get(id(a), "main"),
+                "weight": round(float(a.weight), 3),
+            }
+            for a in anchors
+        ],
         "fresh": fresh_diag,
         "warnings": warnings,
         "timings": timings,
         "export": None,
         "_picks": tracks,
     }
+
+
+def sync_youtube_feedback(
+    conn: sqlite3.Connection,
+    sink: Any,
+    playlist_name: str,
+    kind: str,
+) -> dict[str, Any]:
+    """Read thumbs-up / thumbs-down from the existing YouTube Music playlist
+    before it is replaced, recording explicit Keeps and Passes for matched
+    tracks that have no newer GUI judgment.
+
+    Returns ``{"likes": N, "dislikes": M, "summary": str | None}``.
+    Never raises on transient YouTube Music read errors (returns ``error`` key).
+    """
+    out: dict[str, Any] = {"likes": 0, "dislikes": 0, "summary": None}
+    ytm = getattr(sink, "ytm", None)
+    id_store = getattr(sink, "id_store", None)
+    if ytm is None or id_store is None or not hasattr(ytm, "get_playlist"):
+        return out
+    playlist_id = id_store.get(playlist_name)
+    if not playlist_id:
+        return out
+    try:
+        playlist = ytm.get_playlist(playlist_id, limit=None)
+    except Exception as exc:
+        out["error"] = f"Could not read YouTube feedback: {type(exc).__name__}"
+        return out
+    tracks = playlist.get("tracks") if isinstance(playlist, dict) else None
+    if not isinstance(tracks, list) or not tracks:
+        return out
+
+    # Collect known tracks by video_id from feed_run_tracks (latest first) and served_ledger.
+    by_video: dict[str, tuple[str, str]] = {}
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_run_tracks'").fetchone():
+        for vid, tkey, ran_at in conn.execute(
+            """SELECT t.video_id, t.track_key, r.ran_at
+               FROM feed_run_tracks t JOIN feed_runs r ON r.id = t.run_id
+               WHERE t.video_id IS NOT NULL AND t.video_id != ''
+               ORDER BY r.ran_at DESC, t.rank ASC"""
+        ):
+            if vid not in by_video:
+                by_video[vid] = (tkey, ran_at or "")
+    for vid, artist, title, served_at in conn.execute(
+        """SELECT video_id, artist, title, served_at
+           FROM served_ledger
+           WHERE video_id IS NOT NULL AND video_id != ''
+           ORDER BY served_at DESC, rowid DESC"""
+    ):
+        if vid not in by_video and (artist or title):
+            by_video[vid] = (_key(artist or "", title or ""), served_at or "")
+
+    step_tag = f"ytmusic:{kind}"
+    for item in tracks:
+        if not isinstance(item, dict):
+            continue
+        vid = item.get("videoId")
+        status = item.get("likeStatus")
+        if not vid or status not in ("LIKE", "DISLIKE"):
+            continue
+        match = by_video.get(vid)
+        if not match:
+            continue
+        tkey, served_at = match
+        desired = "keep" if status == "LIKE" else "pass"
+        row = conn.execute(
+            "SELECT verdict, step_id, at FROM judgments WHERE track_key = ?",
+            (tkey,),
+        ).fetchone()
+        if row is not None:
+            cur_verdict, cur_step, cur_updated = row
+            if cur_verdict == desired:
+                continue
+            if cur_verdict is not None and not str(cur_step or "").startswith("ytmusic:"):
+                if not served_at or (cur_updated or "") >= served_at:
+                    continue
+        ctrl = conn.execute(
+            "SELECT revision FROM judgment_controls WHERE track_key = ?", (tkey,)
+        ).fetchone()
+        expected_rev = int(ctrl[0]) if ctrl else 0
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            storage.change_judgment(
+                conn,
+                track_key=tkey,
+                step_id=step_tag,
+                verdict=desired,
+                expected_revision=expected_rev,
+            )
+            conn.commit()
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            continue
+        if desired == "keep":
+            out["likes"] += 1
+        else:
+            out["dislikes"] += 1
+
+    if out["likes"] or out["dislikes"]:
+        like_word = "like" if out["likes"] == 1 else "likes"
+        dislike_word = "dislike" if out["dislikes"] == 1 else "dislikes"
+        out["summary"] = f"Synced {out['likes']} {like_word}, {out['dislikes']} {dislike_word} from YouTube Music"
+    return out
+
+
+def _persist_feed_run(
+    conn: sqlite3.Connection,
+    kind: str,
+    result: dict[str, Any],
+    *,
+    job_run_id: int | None = None,
+    ran_at: str | None = None,
+) -> int:
+    ts = ran_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    tracks_payload = []
+    for t in result.get("tracks") or []:
+        artist = t.get("artist") or ""
+        title = t.get("title") or ""
+        tracks_payload.append({
+            "track_key": _key(artist, title),
+            "track_id": t.get("id") or "",
+            "video_id": t.get("video_id"),
+            "artist": artist,
+            "title": title,
+            "source": t.get("source") or "similar",
+            "score": t.get("score") or 0.0,
+            "max_sim": t.get("max_sim"),
+            "why": t.get("why") or "",
+            "via": t.get("via") or "",
+            "hop": t.get("hop") or 0,
+            "label": t.get("label"),
+            "source_url": t.get("source_url"),
+            "matched_seeds": t.get("matched_seeds") or [],
+        })
+    return storage.save_feed_run(
+        conn,
+        kind=kind,
+        job_run_id=job_run_id,
+        ran_at=ts,
+        playlist_name=result.get("name") or DEFAULT_NAMES[kind],
+        playlist_url=result.get("playlist_url"),
+        anchors=result.get("anchors") or [],
+        sources=result.get("sources") or {},
+        dropped=result.get("dropped") or {},
+        warnings=result.get("warnings") or [],
+        tracks=tracks_payload,
+    )
 
 
 def run_playlist(
@@ -661,8 +1114,11 @@ def run_playlist(
     playlist is logged in ``job_runs`` like a scheduled one, so its card shows
     the outcome, and a success counts as the current scheduled occurrence."""
     cfg = cfg or load_config()
-    run = lambda: _run_playlist(kind, cfg=cfg, conn=conn, client=client, sink=sink, name=name,  # noqa: E731
-                                dry_run=dry_run, now=now, notify=notify, discogs_client=discogs_client)
+    run = lambda job_run_id=None: _run_playlist(  # noqa: E731
+        kind, cfg=cfg, conn=conn, client=client, sink=sink, name=name,
+        dry_run=dry_run, now=now, notify=notify, discogs_client=discogs_client,
+        job_run_id=job_run_id,
+    )
     if dry_run:
         return run()
     if not log_run or (name or DEFAULT_NAMES[kind]) != DEFAULT_NAMES[kind]:
@@ -685,7 +1141,7 @@ def run_playlist(
             log.rollback()
             raise
         try:
-            result = _locked(run, cfg, conn)
+            result = _locked(lambda: run(job_run_id=run_id), cfg, conn)
         except BaseException as exc:
             storage.job_finish(log, run_id, "error",
                                _safe_detail(exc, target=cfg.youtube_target) if isinstance(exc, Exception) else "interrupted")
@@ -716,7 +1172,7 @@ def _locked(run: Callable[[], dict[str, Any]], cfg: AppConfig, conn: sqlite3.Con
 
 
 def _run_playlist(kind, *, cfg, conn, client, sink, name, dry_run, now, notify,
-                  discogs_client=None) -> dict[str, Any]:
+                  discogs_client=None, job_run_id: int | None = None) -> dict[str, Any]:
     own_conn, own_client = conn is None, client is None
     conn = conn if conn is not None else api.open_db(cfg.db_path)
     client = client or api.make_client(cfg)
@@ -729,8 +1185,20 @@ def _run_playlist(kind, *, cfg, conn, client, sink, name, dry_run, now, notify,
                 sink = YTMusicSink(id_store=api.DbIdStore(conn), target=cfg.youtube_target)
             except Exception as exc:  # fail before spending any lookups
                 raise PlaylistError(api._export_error(exc, target=cfg.youtube_target)) from exc
+        yt_feedback = None
+        playlist_name = name or DEFAULT_NAMES[kind]
+        if not dry_run and sink is not None and cfg.ytmusic_sync_feedback:
+            if notify:
+                notify("Checking YouTube Music thumbs-up/down feedback")
+            yt_feedback = sync_youtube_feedback(conn, sink, playlist_name, kind)
+            if yt_feedback.get("summary") and notify:
+                notify(yt_feedback["summary"])
         result = plan_playlist(kind, conn, client, cfg=cfg, name=name, now=now,
                                http_cache=cache, notify=notify, discogs_client=discogs_client)
+        if yt_feedback is not None:
+            result["youtube_feedback"] = yt_feedback
+            if yt_feedback.get("error"):
+                result["warnings"].append(yt_feedback["error"])
         picks = result.pop("_picks")
         if dry_run or not picks:
             return result
@@ -741,11 +1209,19 @@ def _run_playlist(kind, *, cfg, conn, client, sink, name, dry_run, now, notify,
             def still_allowed(candidates):
                 # Rechecked under the ledger lock: a manual export, a library
                 # scan or a mute may have landed while this plan was being made.
-                fresh_ex = load_exclusions(conn, build_feed_profile(conn, now=now), scope="feed")
+                fresh_ex = load_exclusions(conn, build_feed_profile(conn, now=now), scope="feed",
+                                           served_cooldown_days=cfg.served_cooldown_days, now=now)
                 return [p for p in candidates if fresh_ex.reason(p.track, getattr(p, "label", None)) is None]
 
+            served_since = None
+            if cfg.served_cooldown_days:
+                ref_now = now or datetime.now(timezone.utc)
+                if ref_now.tzinfo is None:
+                    ref_now = ref_now.replace(tzinfo=timezone.utc)
+                served_since = (ref_now - timedelta(days=cfg.served_cooldown_days)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
             report = api.export(picks, result["name"], sink=sink, conn=conn, description=description,
-                                drop_served=True, recheck=still_allowed, target=cfg.youtube_target)
+                                drop_served=True, recheck=still_allowed, target=cfg.youtube_target,
+                                served_since=served_since)
         except Exception as exc:
             result["export_error"] = api._export_error(exc, target=cfg.youtube_target)
         else:
@@ -755,6 +1231,9 @@ def _run_playlist(kind, *, cfg, conn, client, sink, name, dry_run, now, notify,
                 result["warnings"].append(f"{len(report.omitted)} picks left out at export "
                                           "(served by another playlist meanwhile, or no video)")
         result["timings"]["export_s"] = round(time.perf_counter() - t0, 2)
+        if name is None or name == DEFAULT_NAMES[kind]:
+            run_ts = now.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z") if now and now.tzinfo else None
+            result["feed_run_id"] = _persist_feed_run(conn, kind, result, job_run_id=job_run_id, ran_at=run_ts)
         return result
     finally:
         if cache is not None:
@@ -788,4 +1267,6 @@ def run_outcome(result: dict[str, Any]) -> str:
         # The tracks are already in the served ledger; the retry builds a new plan.
         raise PlaylistError(f"Playlist not verified: {len(report.get('missing', []))} missing, "
                             f"{len(report.get('failed', []))} failed ({report.get('playlist_url')})")
-    return f"{len(result['tracks'])} tracks, verified: {report.get('playlist_url')}"
+    fb = (result.get("youtube_feedback") or {}).get("summary")
+    base = f"{len(result['tracks'])} tracks, verified: {report.get('playlist_url')}"
+    return f"{base} ({fb})" if fb else base

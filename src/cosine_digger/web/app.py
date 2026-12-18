@@ -27,7 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import api, chain, playlists, schedule, session, youtube
+from .. import api, chain, playlists, schedule, session, storage, youtube
 from .. import companion as pairing
 from ..commands.doctor import run_checks
 from ..config import ENV_VARS, SECRET_FIELDS, load_config, save_settings, usable_key
@@ -718,12 +718,24 @@ def create_app(
                     if playlist_id
                     else None,
                     "last_run": redact(last),
+                    "latest_run": redact(storage.latest_feed_run(conn, kind, youtube_target=config.youtube_target)),
                     "scheduled": scheduled,
                     "next_run": schedule.next_run(kind, config, datetime.now().astimezone()).isoformat()
                     if scheduled
                     else None,
                 }
             return result
+
+    @app.get("/api/playlists/{kind}/latest")
+    def playlist_latest_read(kind: Literal["daily", "weekly"]):
+        config = current_config()
+        with closing(api.open_db(config.db_path)) as conn:
+            latest = storage.latest_feed_run(conn, kind, youtube_target=config.youtube_target)
+            return (
+                redact(latest)
+                if latest is not None
+                else {"kind": kind, "tracks": [], "anchors": [], "sources": {}, "dropped": {}, "warnings": []}
+            )
 
     @app.get("/api/sessions")
     def sessions_read(limit: int = Query(20, ge=1, le=100)):

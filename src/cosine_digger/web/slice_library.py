@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from contextlib import closing
-from itertools import combinations
 import json
 
 from .. import api, storage, taste
@@ -183,10 +182,52 @@ def keeps_library(conn) -> dict:
         for key in set(gui) | set(legacy):
             effective[key] = storage.effective_judgment(conn, key, legacy=legacy)
 
-        missing_legacy = {key for key, judgment in effective.items()
-                          if judgment["verdict"] == "keep" and key not in meta_by_key}
+        missing_meta = {key for key, judgment in effective.items()
+                        if judgment["verdict"] == "keep" and key not in meta_by_key}
         legacy_meta = {}
-        if missing_legacy:
+        feed_runs_meta = {}
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_runs'").fetchone():
+            feed_runs_meta = {
+                row["id"]: row
+                for row in storage._rows(conn, "SELECT id,kind,playlist_name FROM feed_runs")
+            }
+        external_meta = {}
+        if missing_meta:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_run_tracks'").fetchone():
+                for row in storage._rows(
+                    conn,
+                    "SELECT run_id,track_key,artist,title,track_id,video_id,label "
+                    "FROM feed_run_tracks ORDER BY run_id DESC,rank ASC",
+                ):
+                    key = row["track_key"]
+                    if key not in missing_meta or key in external_meta:
+                        continue
+                    tid = row["track_id"] or ""
+                    cosine_id = tid if tid and not tid.startswith("yt:") else None
+                    lbl = (row["label"] or "").strip()
+                    external_meta[key] = {
+                        "artist": row["artist"] or "", "title": row["title"] or "",
+                        "cosine_id": cosine_id, "video_id": row["video_id"], "year": None, "styles": [],
+                        "labels": [lbl] if lbl else [],
+                        "label_keys": [fact_key("label", None, lbl)] if lbl else [],
+                        "labels_known": bool(lbl),
+                    }
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='keep_neighbors'").fetchone():
+                for row in storage._rows(
+                    conn,
+                    "SELECT neighbor_key,artist,title,neighbor_id,video_id "
+                    "FROM keep_neighbors ORDER BY score DESC",
+                ):
+                    key = row["neighbor_key"]
+                    if key not in missing_meta or key in external_meta:
+                        continue
+                    tid = row["neighbor_id"] or ""
+                    cosine_id = tid if tid and not tid.startswith("yt:") else None
+                    external_meta[key] = {
+                        "artist": row["artist"] or "", "title": row["title"] or "",
+                        "cosine_id": cosine_id, "video_id": row["video_id"], "year": None, "styles": [],
+                        "labels": [], "label_keys": [], "labels_known": False,
+                    }
             rows = storage._rows(conn, """SELECT r.artist,r.track_name AS title,r.track_id,r.video_id,
                     e.created_at AS at
                 FROM result_events e JOIN session_results r ON r.id=e.result_id
@@ -194,19 +235,34 @@ def keeps_library(conn) -> dict:
                 ORDER BY e.created_at,e.id""")
             for row in rows:
                 key = api._key(row["artist"] or "", row["title"] or "")
-                if key in missing_legacy:
+                if key in missing_meta:
                     legacy_meta[key] = {
                         "artist": row["artist"] or "", "title": row["title"] or "",
                         "cosine_id": None, "video_id": row["video_id"], "year": None, "styles": [],
                         "labels": [], "label_keys": [], "labels_known": False,
                     }
+            still_missing = missing_meta - set(external_meta) - set(legacy_meta)
+            if still_missing:
+                for row in storage._rows(
+                    conn,
+                    "SELECT track_id,video_id,artist,title FROM served_ledger "
+                    "WHERE artist IS NOT NULL AND title IS NOT NULL ORDER BY served_at DESC",
+                ):
+                    key = api._key(row["artist"] or "", row["title"] or "")
+                    if key in still_missing and key not in external_meta:
+                        tid = row["track_id"] or ""
+                        cosine_id = tid if tid and not tid.startswith("yt:") else None
+                        external_meta[key] = {
+                            "artist": row["artist"] or "", "title": row["title"] or "",
+                            "cosine_id": cosine_id, "video_id": row["video_id"], "year": None, "styles": [],
+                            "labels": [], "label_keys": [], "labels_known": False,
+                        }
 
         result = []
         for key, judgment in effective.items():
             if judgment["verdict"] != "keep":
                 continue
-            from_pick = key in meta_by_key
-            meta = meta_by_key.get(key) or legacy_meta.get(key) or {
+            meta = meta_by_key.get(key) or external_meta.get(key) or legacy_meta.get(key) or {
                 "artist": "", "title": "", "cosine_id": None, "video_id": None, "year": None, "styles": [],
                 "labels": [], "label_keys": [], "labels_known": False}
             rows = by_key.get(key, [])
@@ -224,10 +280,24 @@ def keeps_library(conn) -> dict:
             if judgment["source"] == "legacy":
                 kept_in = {"source": "legacy", "at": judgment["at"]}
             else:
-                step = steps.get(judgment["step_id"])
-                kept_in = ({"source": "gui", "dig_id": step["dig_id"], "dig_name": step["dig_name"],
-                            "step_id": step["id"], "step_number": step["number"], "at": judgment["at"]}
-                           if step else {"source": "gui", "at": judgment["at"]})
+                sid = judgment["step_id"] or ""
+                step = steps.get(sid)
+                if step:
+                    kept_in = {"source": "gui", "dig_id": step["dig_id"], "dig_name": step["dig_name"],
+                               "step_id": step["id"], "step_number": step["number"], "at": judgment["at"]}
+                elif sid.startswith("feed:"):
+                    raw_id = sid.split(":", 1)[1]
+                    run_id = int(raw_id) if raw_id.isascii() and raw_id.isdecimal() else None
+                    run = feed_runs_meta.get(run_id) if run_id is not None else None
+                    kept_in = {"source": "feed", "feed_kind": run["kind"] if run else None,
+                               "feed_name": run["playlist_name"] if run else "Feed",
+                               "run_id": run_id, "at": judgment["at"]}
+                elif sid == "bridge":
+                    kept_in = {"source": "bridge", "at": judgment["at"]}
+                elif sid.startswith("ytmusic:"):
+                    kept_in = {"source": "ytmusic", "at": judgment["at"]}
+                else:
+                    kept_in = {"source": "gui", "at": judgment["at"]}
             result.append({
                 "track_key": key, "artist": meta["artist"], "title": meta["title"],
                 "cosine_id": meta["cosine_id"], "video_id": meta["video_id"],
@@ -236,140 +306,10 @@ def keeps_library(conn) -> dict:
                 "labels_known": meta["labels_known"],
                 "kept_at": judgment["at"], "kept_in": kept_in,
                 "seen_dig_count": len(digs), "step_recurrence": recurrence,
-                "point": _point(key, meta, indexed=from_pick),
+                "point": _point(key, meta, indexed=bool(meta.get("cosine_id"))),
             })
         result.sort(key=lambda item: (item["kept_at"] or "", item["track_key"]), reverse=True)
         return {"keeps": result}
-
-
-def _dig_order(created_at, dig_id):
-    return ((created_at or ""), dig_id)
-
-
-def connections_library(conn) -> dict:
-    """Current keeps related by real dig appearances, not tags or repeated steps.
-
-    A cluster is a maximal set of two or more effective keeps that all appeared
-    in the same two or more distinct digs. Each (keep, dig) pair counts once
-    however many steps of that dig contained the keep. Pairwise counts that
-    run deeper than the whole cluster are kept separately as stronger pairs.
-    Recurrence inside a single dig is listed apart and never adds a dig.
-    Discogs labels are reported honestly from ready facts; styles never form
-    a relationship here.
-    """
-    with storage._slice_read(conn):
-        keeps = keeps_library(conn)["keeps"]
-        by_key = {keep["track_key"]: keep for keep in keeps}
-        digs_by_key = defaultdict(dict)
-        digs_meta = {}
-        placements = storage._rows(conn, """SELECT p.track_key,s.id AS step_id,s.dig_id,
-                d.name AS dig_name,d.created_at AS dig_created_at
-            FROM step_picks p JOIN steps s ON s.id=p.step_id JOIN digs d ON d.id=s.dig_id
-            ORDER BY d.created_at,d.id,s.number,p.rank""")
-        for row in placements:
-            digs_meta.setdefault(row["dig_id"], {
-                "dig_id": row["dig_id"], "dig_name": row["dig_name"],
-                "created_at": row["dig_created_at"],
-            })
-            if row["track_key"] not in by_key:
-                continue
-            information = digs_by_key[row["track_key"]].setdefault(row["dig_id"], {
-                "dig_id": row["dig_id"], "dig_name": row["dig_name"],
-                "created_at": row["dig_created_at"], "steps": set(),
-            })
-            information["steps"].add(row["step_id"])
-
-        first_step, root_step = {}, {}
-        for row in storage._rows(conn, "SELECT id,dig_id,parent_id FROM steps ORDER BY dig_id,number,id"):
-            first_step.setdefault(row["dig_id"], row["id"])
-            if row["parent_id"] is None:
-                root_step.setdefault(row["dig_id"], row["id"])
-        dig_roots = {dig_id: root_step.get(dig_id, step_id) for dig_id, step_id in first_step.items()}
-
-        def keep_order(keep):
-            return ((keep["artist"] or "").casefold(), (keep["title"] or "").casefold(), keep["track_key"])
-
-        def dig_view(dig_id):
-            info = digs_meta[dig_id]
-            return {"dig_id": dig_id, "dig_name": info["dig_name"],
-                    "created_at": info["created_at"], "step_id": dig_roots.get(dig_id)}
-
-        def digs_sorted(dig_ids):
-            return sorted(dig_ids, key=lambda dig_id: _dig_order(digs_meta[dig_id]["created_at"], dig_id),
-                          reverse=True)
-
-        # Candidate groups: the keeps that appear in both digs of any dig pair.
-        pair_groups = defaultdict(set)
-        for track_key, digs in digs_by_key.items():
-            ordered = sorted(digs)
-            for first, second in combinations(ordered, 2):
-                pair_groups[(first, second)].add(track_key)
-        candidates = {frozenset(keys) for keys in pair_groups.values() if len(keys) >= 2}
-        # Keep only inclusion-maximal groups: if adding another keep still leaves
-        # two shared digs, the smaller group is already part of that larger one.
-        maximal = []
-        for group in sorted(candidates, key=lambda keys: (-len(keys), sorted(keys))):
-            if not any(group < larger for larger in maximal):
-                maximal.append(group)
-
-        clusters = []
-        for group in maximal:
-            group_keeps = sorted((by_key[key] for key in group), key=keep_order)
-            keys = [keep["track_key"] for keep in group_keeps]
-            common = set.intersection(*(set(digs_by_key[key]) for key in keys))
-            shared_digs = digs_sorted(common)
-            stronger = []
-            for first, second in combinations(keys, 2):
-                pair_shared = set(digs_by_key[first]) & set(digs_by_key[second])
-                if len(pair_shared) > len(common):
-                    stronger.append({
-                        "track_keys": [first, second],
-                        "dig_count": len(pair_shared),
-                        "digs": [dig_view(dig_id) for dig_id in digs_sorted(pair_shared)],
-                    })
-            if not all(keep["labels_known"] for keep in group_keeps):
-                label_status, shared_labels = "unknown", []
-            else:
-                label_maps = [{key: name for key, name in zip(keep["label_keys"], keep["labels"])}
-                              for keep in group_keeps]
-                common_labels = set.intersection(*(set(label_map) for label_map in label_maps))
-                shared_labels = sorted({label_maps[0][key] for key in common_labels}, key=str.casefold)
-                label_status = "shared" if shared_labels else "none"
-            clusters.append({
-                "track_keys": keys,
-                "keeps": [{
-                    "track_key": keep["track_key"], "artist": keep["artist"], "title": keep["title"],
-                    "year": keep["year"], "labels": keep["labels"], "labels_known": keep["labels_known"],
-                    "point": keep["point"],
-                } for keep in group_keeps],
-                "dig_count": len(common),
-                "digs": [dig_view(dig_id) for dig_id in shared_digs],
-                "stronger_pairs": stronger,
-                "label_status": label_status,
-                "shared_labels": shared_labels,
-            })
-        clusters.sort(key=lambda cluster: (
-            -cluster["dig_count"], -len(cluster["track_keys"]),
-            (cluster["keeps"][0]["artist"] or "").casefold(),
-            (cluster["keeps"][0]["title"] or "").casefold(), cluster["track_keys"][0]))
-
-        recurrences = []
-        for keep in keeps:
-            for recurrence in keep["step_recurrence"]:
-                if recurrence["steps"] <= 1:
-                    continue
-                recurrences.append({
-                    "track_key": keep["track_key"], "artist": keep["artist"], "title": keep["title"],
-                    "year": keep["year"], "labels": keep["labels"], "labels_known": keep["labels_known"],
-                    "point": keep["point"], "dig_id": recurrence["dig_id"],
-                    "dig_name": recurrence["dig_name"], "steps": recurrence["steps"],
-                    "step_id": dig_roots.get(recurrence["dig_id"]),
-                    "label_keys": keep["label_keys"],
-                })
-        recurrences.sort(key=lambda item: (
-            -item["steps"], (item["artist"] or "").casefold(), (item["title"] or "").casefold(),
-            item["dig_id"], item["track_key"]))
-        return {"connections": {"clusters": clusters, "recurrences": recurrences}}
 
 
 def label_overview(conn) -> dict:

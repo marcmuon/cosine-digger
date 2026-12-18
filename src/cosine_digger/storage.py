@@ -387,11 +387,75 @@ CREATE INDEX IF NOT EXISTS idx_slice_jobs_step ON slice_jobs(step_id, attempt);
 """
 
 
+_DISCOVERY_UPGRADE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS keep_neighbor_fetches (
+  track_key TEXT PRIMARY KEY,
+  cosine_id TEXT NOT NULL,
+  requested INTEGER NOT NULL,
+  returned INTEGER NOT NULL,
+  fetched_at TEXT NOT NULL,
+  error TEXT
+);
+CREATE TABLE IF NOT EXISTS keep_neighbors (
+  track_key TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  neighbor_id TEXT NOT NULL,
+  neighbor_key TEXT NOT NULL,
+  artist TEXT NOT NULL,
+  title TEXT NOT NULL,
+  video_id TEXT,
+  score REAL,
+  PRIMARY KEY(track_key, rank)
+);
+CREATE INDEX IF NOT EXISTS idx_keep_neighbors_neighbor_key ON keep_neighbors(neighbor_key);
+
+CREATE TABLE IF NOT EXISTS feed_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL CHECK(kind IN ('daily','weekly')),
+  job_run_id INTEGER REFERENCES job_runs(id),
+  ran_at TEXT NOT NULL,
+  playlist_name TEXT NOT NULL,
+  playlist_url TEXT,
+  anchors_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(anchors_json)),
+  sources_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(sources_json)),
+  dropped_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(dropped_json)),
+  warnings_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(warnings_json))
+);
+CREATE INDEX IF NOT EXISTS idx_feed_runs_kind_ran ON feed_runs(kind, ran_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS feed_run_tracks (
+  run_id INTEGER NOT NULL REFERENCES feed_runs(id) ON DELETE CASCADE,
+  rank INTEGER NOT NULL CHECK(rank > 0),
+  track_key TEXT NOT NULL,
+  track_id TEXT NOT NULL,
+  video_id TEXT,
+  artist TEXT NOT NULL,
+  title TEXT NOT NULL,
+  source TEXT NOT NULL,
+  score REAL NOT NULL DEFAULT 0.0,
+  max_sim REAL,
+  why TEXT NOT NULL DEFAULT '',
+  via TEXT NOT NULL DEFAULT '',
+  hop INTEGER NOT NULL DEFAULT 0,
+  label TEXT,
+  source_url TEXT,
+  matched_seeds_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(matched_seeds_json)),
+  PRIMARY KEY(run_id, rank)
+);
+CREATE INDEX IF NOT EXISTS idx_feed_run_tracks_key ON feed_run_tracks(track_key);
+CREATE INDEX IF NOT EXISTS idx_feed_run_tracks_video ON feed_run_tracks(video_id);
+"""
+
+
 def _migration_v4(conn: sqlite3.Connection) -> None:
     _execute_schema(conn, _SLICE_SCHEMA)
 
 
-_MIGRATIONS = (_migration_v1, _migration_v2, _migration_v3, _migration_v4)
+def _migration_v5(conn: sqlite3.Connection) -> None:
+    _execute_schema(conn, _DISCOVERY_UPGRADE_SCHEMA)
+
+
+_MIGRATIONS = (_migration_v1, _migration_v2, _migration_v3, _migration_v4, _migration_v5)
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -422,18 +486,27 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def record_served(conn: sqlite3.Connection, playlist: str, tracks: list[dict]) -> str:
+def record_served(conn: sqlite3.Connection, playlist: str, tracks: list[dict], *,
+                  served_at: str | None = None) -> str:
     """Append a serving event for each track, with one timestamp per batch;
     returns that timestamp (the batch's handle for ``unrecord_served``)."""
-    served_at = _now_iso()
+    served_at = served_at or _now_iso()
+    deduped = []
+    seen = set()
+    for track in tracks:
+        pair = (track["track_id"], track.get("video_id"))
+        if pair in seen:
+            continue
+        seen.add(pair)
+        deduped.append((track["track_id"], track.get("video_id"), track.get("artist"),
+                        track.get("title"), playlist, served_at))
     with conn:
         conn.executemany(
             """INSERT INTO served_ledger
                (track_id, video_id, artist, title, playlist, served_at)
                VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(track_id, playlist, served_at) DO NOTHING""",
-            [(track["track_id"], track.get("video_id"), track.get("artist"),
-              track.get("title"), playlist, served_at) for track in tracks],
+            deduped,
         )
     return served_at
 
@@ -456,12 +529,262 @@ def record_known(conn: sqlite3.Connection, tracks: list[dict], source: str) -> N
         )
 
 
-def served_keys(conn: sqlite3.Connection) -> set[str]:
-    """Return every track and video ID ever served, across all playlists."""
+def served_keys(conn: sqlite3.Connection, *, since: str | None = None) -> set[str]:
+    """Return every track and video ID served (optionally since an ISO UTC cutoff)."""
+    if since is None:
+        return {row[0] for row in conn.execute(
+            "SELECT track_id FROM served_ledger UNION "
+            "SELECT video_id FROM served_ledger WHERE video_id IS NOT NULL"
+        )}
     return {row[0] for row in conn.execute(
-        "SELECT track_id FROM served_ledger UNION "
-        "SELECT video_id FROM served_ledger WHERE video_id IS NOT NULL"
+        "SELECT track_id FROM served_ledger WHERE served_at >= ? UNION "
+        "SELECT video_id FROM served_ledger WHERE video_id IS NOT NULL AND served_at >= ?",
+        (since, since),
     )}
+
+
+def save_feed_run(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    job_run_id: int | None,
+    ran_at: str,
+    playlist_name: str,
+    playlist_url: str | None,
+    anchors: list[dict],
+    sources: dict,
+    dropped: dict,
+    warnings: list[str],
+    tracks: list[dict],
+    keep_limit: int = 30,
+) -> int:
+    """Persist a full non-dry feed run and prune older runs beyond ``keep_limit`` per kind."""
+    if kind not in ("daily", "weekly"):
+        raise ValueError(f"Unknown feed kind: {kind!r}")
+    with conn:
+        cursor = conn.execute(
+            """INSERT INTO feed_runs
+               (kind, job_run_id, ran_at, playlist_name, playlist_url,
+                anchors_json, sources_json, dropped_json, warnings_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                kind,
+                job_run_id,
+                ran_at,
+                playlist_name,
+                playlist_url,
+                canonical_json(anchors),
+                canonical_json(sources),
+                canonical_json(dropped),
+                canonical_json(warnings),
+            ),
+        )
+        run_id = cursor.lastrowid
+        conn.executemany(
+            """INSERT INTO feed_run_tracks
+               (run_id, rank, track_key, track_id, video_id, artist, title, source,
+                score, max_sim, why, via, hop, label, source_url, matched_seeds_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    run_id,
+                    rank,
+                    t["track_key"],
+                    t["track_id"],
+                    t.get("video_id"),
+                    t.get("artist") or "",
+                    t.get("title") or "",
+                    t.get("source") or "similar",
+                    float(t.get("score") or 0.0),
+                    t.get("max_sim"),
+                    t.get("why") or "",
+                    t.get("via") or "",
+                    int(t.get("hop") or 0),
+                    t.get("label"),
+                    t.get("source_url"),
+                    canonical_json(t.get("matched_seeds") or []),
+                )
+                for rank, t in enumerate(tracks, start=1)
+            ],
+        )
+        stale_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM feed_runs WHERE kind = ? ORDER BY ran_at DESC, id DESC LIMIT -1 OFFSET ?",
+                (kind, keep_limit),
+            ).fetchall()
+        ]
+        if stale_ids:
+            marks = ",".join("?" for _ in stale_ids)
+            conn.execute(f"DELETE FROM feed_run_tracks WHERE run_id IN ({marks})", stale_ids)
+            conn.execute(f"DELETE FROM feed_runs WHERE id IN ({marks})", stale_ids)
+    return run_id
+
+
+def latest_feed_run(conn: sqlite3.Connection, kind: str, *, youtube_target: str | None = None) -> dict | None:
+    """Return the latest persisted run for ``kind`` enriched with current judgments and mutes."""
+    from . import youtube
+    from .taste import normalize_artist
+
+    with _slice_read(conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_runs'").fetchone():
+            return None
+        run = _row(conn, "SELECT * FROM feed_runs WHERE kind = ? ORDER BY ran_at DESC, id DESC LIMIT 1", (kind,))
+        if run is None:
+            return None
+        rows = _rows(conn, "SELECT * FROM feed_run_tracks WHERE run_id = ? ORDER BY rank", (run["id"],))
+        legacy = legacy_judgments(conn) if rows else {}
+        muted_artists = set()
+        muted_labels = set()
+        for lead_type, lead_value in conn.execute("SELECT lead_type, lead_value FROM muted_leads"):
+            norm = normalize_artist(lead_value or "")
+            if not norm:
+                continue
+            if (lead_type or "").lower() == "label":
+                muted_labels.add(norm)
+            else:
+                muted_artists.add(norm)
+        tracks = []
+        for row in rows:
+            key = row["track_key"]
+            control = _row(conn, "SELECT revision FROM judgment_controls WHERE track_key=?", (key,))
+            judgment = {**effective_judgment(conn, key, legacy=legacy),
+                        "revision": control["revision"] if control else 0}
+            tid = row["track_id"] or ""
+            is_cosine = bool(tid) and not tid.startswith("yt:")
+            artist = row["artist"] or ""
+            title = row["title"] or ""
+            name = f"{artist} - {title}" if artist else title or key
+            artist_norm = normalize_artist(artist)
+            label_norm = normalize_artist(row["label"] or "") if row["label"] else ""
+            muted = bool((artist_norm and artist_norm in muted_artists) or (label_norm and label_norm in muted_labels))
+            tracks.append({
+                "rank": row["rank"],
+                "id": tid,
+                "track_key": key,
+                "artist": artist,
+                "title": title,
+                "video_id": row["video_id"],
+                "youtube_url": youtube.watch_url(row["video_id"], target=youtube_target) if row["video_id"] else None,
+                "source": row["source"],
+                "score": round(float(row["score"]), 4),
+                "max_sim": round(float(row["max_sim"]), 4) if row["max_sim"] is not None else None,
+                "why": row["why"],
+                "via": row["via"],
+                "hop": row["hop"],
+                "label": row["label"],
+                "source_url": row["source_url"],
+                "matched_seeds": json.loads(row["matched_seeds_json"]),
+                "judgment": judgment,
+                "muted": muted,
+                "point": {
+                    "point_id": f"track:{key}",
+                    "kind": "track",
+                    "name": name,
+                    "track_key": key,
+                    "artist": artist or None,
+                    "title": title or None,
+                    "cosine_id": tid if is_cosine else None,
+                    "video_id": row["video_id"],
+                    "indexed": True if is_cosine else None,
+                },
+            })
+        return {
+            "id": run["id"],
+            "kind": run["kind"],
+            "job_run_id": run["job_run_id"],
+            "ran_at": run["ran_at"],
+            "playlist_name": run["playlist_name"],
+            "playlist_url": run["playlist_url"],
+            "anchors": json.loads(run["anchors_json"]),
+            "sources": json.loads(run["sources_json"]),
+            "dropped": json.loads(run["dropped_json"]),
+            "warnings": json.loads(run["warnings_json"]),
+            "tracks": tracks,
+        }
+
+
+def recent_feed_anchor_keys(conn: sqlite3.Connection, kind: str, *, runs: int = 3) -> set[tuple[str, str]]:
+    """Normalized (artist, title) keys of anchors used in the last ``runs`` persisted runs of ``kind``."""
+    from .taste import normalize_artist
+
+    if runs <= 0:
+        return set()
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feed_runs'").fetchone():
+        return set()
+    rows = conn.execute(
+        "SELECT anchors_json FROM feed_runs WHERE kind = ? ORDER BY ran_at DESC, id DESC LIMIT ?",
+        (kind, runs),
+    ).fetchall()
+    keys: set[tuple[str, str]] = set()
+    for (raw,) in rows:
+        try:
+            anchors = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(anchors, list):
+            continue
+        for anchor in anchors:
+            if not isinstance(anchor, dict):
+                continue
+            artist = normalize_artist(anchor.get("artist") or "")
+            title = " ".join(str(anchor.get("title") or "").casefold().split())
+            if artist and title:
+                keys.add((artist, title))
+    return keys
+
+
+def add_muted_lead(conn: sqlite3.Connection, lead_type: str, lead_value: str) -> dict:
+    """Mute an artist or label (idempotent). Participates in caller transaction if open."""
+    kind = (lead_type or "").strip().lower()
+    value = (lead_value or "").strip()
+    if kind not in ("artist", "label") or not value:
+        raise ValueError("lead_type must be 'artist' or 'label' and lead_value must be non-empty")
+    at = _now_iso()
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """INSERT INTO muted_leads (lead_type, lead_value, muted_at)
+               VALUES (?, ?, ?) ON CONFLICT(lead_type, lead_value) DO NOTHING""",
+            (kind, value, at),
+        )
+        if own:
+            conn.commit()
+    except BaseException:
+        if own:
+            conn.rollback()
+        raise
+    return {"lead_type": kind, "lead_value": value, "muted_at": at}
+
+
+def remove_muted_lead(conn: sqlite3.Connection, lead_type: str, lead_value: str) -> bool:
+    """Unmute an artist or label (case/normalization-insensitive match)."""
+    from .taste import normalize_artist
+
+    kind = (lead_type or "").strip().lower()
+    target = normalize_artist(lead_value or "")
+    if kind not in ("artist", "label") or not target:
+        raise ValueError("lead_type must be 'artist' or 'label' and lead_value must be non-empty")
+    removed = False
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute("SELECT id, lead_value FROM muted_leads WHERE LOWER(lead_type) = ?", (kind,)).fetchall()
+        ids = [row[0] for row in rows if normalize_artist(row[1] or "") == target]
+        if ids:
+            marks = ",".join("?" for _ in ids)
+            conn.execute(f"DELETE FROM muted_leads WHERE id IN ({marks})", ids)
+            removed = True
+        if own:
+            conn.commit()
+    except BaseException:
+        if own:
+            conn.rollback()
+        raise
+    return removed
 
 
 def library_sources(conn: sqlite3.Connection) -> list[dict]:
@@ -1161,7 +1484,32 @@ def effective_judgment(conn: sqlite3.Connection, track_key: str, *, legacy: dict
     return {"verdict": None, "step_id": None, "at": None, "source": "none", "legacy_session_id": None}
 
 
-def _track_membership(conn: sqlite3.Connection, track_key: str, step_id: str) -> None:
+def _track_membership(conn: sqlite3.Connection, track_key: str, step_id: str, *,
+                      allow_pruned_feed: bool = False) -> None:
+    if step_id.startswith("feed:"):
+        raw_id = step_id.split(":", 1)[1]
+        if not raw_id.isascii() or not raw_id.isdecimal():
+            raise ValueError("invalid feed run reference")
+        run_id = int(raw_id)
+        if _row(conn, "SELECT 1 FROM feed_run_tracks WHERE run_id=? AND track_key=?", (run_id, track_key)):
+            return
+        if allow_pruned_feed and not _row(conn, "SELECT 1 FROM feed_runs WHERE id=?", (run_id,)):
+            return
+        raise ValueError("track does not belong to the supplied feed run")
+    if step_id == "bridge":
+        if (_row(conn, "SELECT 1 FROM keep_neighbors WHERE neighbor_key=? LIMIT 1", (track_key,))
+                or _row(conn, "SELECT 1 FROM step_picks WHERE track_key=? LIMIT 1", (track_key,))):
+            return
+        raise ValueError("track does not belong to keep bridges")
+    if step_id.startswith("ytmusic:"):
+        if _row(conn, "SELECT 1 FROM feed_run_tracks WHERE track_key=? LIMIT 1", (track_key,)):
+            return
+        from .api import _key
+        for artist, title in conn.execute(
+                "SELECT artist, title FROM served_ledger WHERE artist IS NOT NULL AND title IS NOT NULL"):
+            if _key(artist, title) == track_key:
+                return
+        raise ValueError("track does not belong to served YouTube Music history")
     _step(conn, step_id)
     if not _row(conn, "SELECT rank FROM step_picks WHERE step_id=? AND track_key=?", (step_id, track_key)):
         raise ValueError("track does not belong to the supplied step")
@@ -1172,7 +1520,7 @@ def change_judgment(conn: sqlite3.Connection, *, track_key: str, step_id: str,
                     undo_change_id: str | None = None) -> dict:
     """PUT, toggle-off, or revision-checked undo; never edits legacy events."""
     _slice_write(conn)
-    _track_membership(conn, track_key, step_id)
+    _track_membership(conn, track_key, step_id, allow_pruned_feed=undo_change_id is not None)
     _positive_int(expected_revision, "expected_revision", minimum=0)
     if verdict not in (None, "keep", "pass") or (undo_change_id and verdict is not None):
         raise ValueError("invalid judgment operation")
@@ -1191,7 +1539,7 @@ def change_judgment(conn: sqlite3.Connection, *, track_key: str, step_id: str,
             raise SliceConflict("only the most recent applied change can be undone")
         restore, suppression = latest["before_gui"], latest["before_suppress_legacy"]
         if restore:
-            _track_membership(conn, track_key, restore["step_id"])
+            _track_membership(conn, track_key, restore["step_id"], allow_pruned_feed=True)
         conn.execute("DELETE FROM judgments WHERE track_key=?", (track_key,))
         if restore:
             conn.execute("INSERT INTO judgments (track_key,verdict,step_id,at) VALUES (?,?,?,?)",

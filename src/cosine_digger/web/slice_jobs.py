@@ -112,6 +112,8 @@ class SliceRuntime:
         self._started = False
         self._workers: set[_Worker] = set()
         self._jobs: dict[str, _Worker] = {}
+        self._bg_threads: set[threading.Thread] = set()
+        self._caching_keys: set[str] = set()
         self._server_lock = None
         self._facts = None
         self._db_path = None
@@ -155,8 +157,11 @@ class SliceRuntime:
         self.stop_accepting()
         with self._admission:
             workers = list(self._workers)
+            bg_threads = list(self._bg_threads)
         for worker in workers:
             worker.thread.join()
+        for thread in bg_threads:
+            thread.join()
         with self._admission:
             if not self._started:
                 return
@@ -167,6 +172,57 @@ class SliceRuntime:
             self._server_lock.__exit__(None, None, None)
             self._server_lock = None
             self._started = False
+
+    def cache_keep_neighbors_async(self, track_key: str, cosine_id: str | None) -> None:
+        """Fire-and-forget single-keep neighbor fetch on Keep; tracked so drain() joins it."""
+        if not cosine_id or not isinstance(cosine_id, str) or cosine_id.startswith("yt:"):
+            return
+        with self._admission:
+            if not self._accepting or not self._db_path or track_key in self._caching_keys:
+                return
+            cfg = self.get_config()
+            try:
+                if not usable_key(cfg.cosine_token, "COSINE_API_TOKEN"):
+                    return
+            except ValueError:
+                return
+            self._caching_keys.add(track_key)
+            db_path = self._db_path
+
+            def work():
+                from .. import keep_bridges
+
+                try:
+                    with closing(storage.connect(db_path)) as conn:
+                        row = storage._row(
+                            conn,
+                            "SELECT cosine_id,error FROM keep_neighbor_fetches WHERE track_key=?",
+                            (track_key,),
+                        )
+                        if row and not row["error"] and row["cosine_id"] == cosine_id:
+                            return
+                    with closing(self.client_factory(cfg)) as client:
+                        keep_bridges.sync_keep_neighbors(
+                            db_path,
+                            client,
+                            track_keys={track_key},
+                            batch=1,
+                            redact=self.redact,
+                        )
+                except Exception:
+                    logger.debug("Background keep-neighbor cache skipped for %s", track_key, exc_info=True)
+                finally:
+                    with self._admission:
+                        self._caching_keys.discard(track_key)
+                        self._bg_threads.discard(threading.current_thread())
+
+            thread = threading.Thread(target=work, name=f"keep-neighbors-{track_key[:24]}", daemon=True)
+            self._bg_threads.add(thread)
+            try:
+                thread.start()
+            except Exception:
+                self._caching_keys.discard(track_key)
+                self._bg_threads.discard(thread)
 
     def owns(self, job_id):
         """Route the sl- namespace here, including missing IDs (which return 404)."""

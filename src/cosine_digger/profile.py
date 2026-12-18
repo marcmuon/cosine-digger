@@ -131,10 +131,34 @@ def _feed_judgments(conn: sqlite3.Connection) -> list[dict]:
         )
         controls = db.rows("judgment_controls", order_by="track_key")
         gui = db.query(
-            "SELECT j.track_key,j.verdict,j.at,p.artist,p.title,p.cosine_id AS track_id,"
+            "SELECT j.track_key,j.verdict,j.step_id,j.at,p.artist,p.title,p.cosine_id AS track_id,"
             "p.video_id,p.facts,p.facts_state FROM judgments j LEFT JOIN step_picks p "
             "ON p.step_id=j.step_id AND p.track_key=j.track_key ORDER BY j.track_key"
         )
+        feed_tracks = db.query(
+            "SELECT run_id,track_key,artist,title,track_id,video_id,label "
+            "FROM feed_run_tracks ORDER BY run_id DESC,rank ASC"
+        )
+        bridge_rows = db.query(
+            "SELECT neighbor_key AS track_key,artist,title,neighbor_id AS track_id,video_id,score "
+            "FROM keep_neighbors ORDER BY score DESC"
+        )
+        served_rows = db.query(
+            "SELECT track_id,video_id,artist,title FROM served_ledger "
+            "WHERE artist IS NOT NULL AND title IS NOT NULL ORDER BY served_at DESC"
+        )
+    feed_by_run: dict[tuple[int, str], dict] = {}
+    feed_latest: dict[str, dict] = {}
+    for row in feed_tracks:
+        feed_by_run.setdefault((row["run_id"], row["track_key"]), row)
+        feed_latest.setdefault(row["track_key"], row)
+    bridge_by_key: dict[str, dict] = {}
+    for row in bridge_rows:
+        bridge_by_key.setdefault(row["track_key"], row)
+    served_by_key: dict[str, dict] = {}
+    for row in served_rows:
+        skey = _key(row["artist"] or "", row["title"] or "")
+        served_by_key.setdefault(skey, row)
     winners = {}
     identities: dict[str, set[str]] = defaultdict(set)
     for row in legacy:
@@ -157,8 +181,32 @@ def _feed_judgments(conn: sqlite3.Connection) -> list[dict]:
                 if key and key not in PLACEHOLDERS:
                     labels.setdefault(key, name)
         key = row["track_key"]
-        identities[key].update(i for i in (row["track_id"], row["video_id"]) if i)
-        winners[key] = {**row, "source": "gui", "labels": list(labels.values())}
+        resolved = dict(row)
+        if not resolved.get("artist") and not resolved.get("title"):
+            step_id = resolved.get("step_id") or ""
+            fallback = None
+            if step_id.startswith("feed:"):
+                raw_id = step_id.split(":", 1)[1]
+                if raw_id.isascii() and raw_id.isdecimal():
+                    fallback = feed_by_run.get((int(raw_id), key))
+                fallback = fallback or feed_latest.get(key)
+            elif step_id == "bridge":
+                fallback = bridge_by_key.get(key) or feed_latest.get(key)
+            elif step_id.startswith("ytmusic:"):
+                fallback = feed_latest.get(key) or served_by_key.get(key)
+            if fallback:
+                resolved["artist"] = fallback.get("artist")
+                resolved["title"] = fallback.get("title")
+                tid = fallback.get("track_id")
+                resolved["track_id"] = tid if tid and not str(tid).startswith("yt:") else None
+                resolved["video_id"] = fallback.get("video_id")
+                if tid:
+                    identities[key].add(tid)
+                flabel = (fallback.get("label") or "").strip()
+                if flabel and normalize_artist(flabel) not in PLACEHOLDERS:
+                    labels.setdefault(normalize_artist(flabel), flabel)
+        identities[key].update(i for i in (resolved["track_id"], resolved["video_id"]) if i)
+        winners[key] = {**resolved, "source": "gui", "labels": list(labels.values())}
     return [{**winners[key], "ids": identities[key]} for key in sorted(winners)]
 
 
@@ -178,13 +226,14 @@ def build_profile(
 
 
 def build_feed_profile(
-    conn: sqlite3.Connection, *, now: datetime | None = None, half_life_days: float = 45.0,
+    conn: sqlite3.Connection, *, now: datetime | None = None, half_life_days: float = 120.0,
 ) -> Profile:
     """Weight only effective keeps/passes and the source-agnostic library.
 
-    Keeps use the existing ``save`` source/count fields in Profile. Browsing
-    contributes neither weights, anchors, display metadata nor relationships.
-    Library math, normalization and anchor limits are shared with the CLI.
+    Keeps use the existing ``save`` source/count fields in Profile with a
+    120-day half-life and 0.35 floor so explicit keeps never sink below
+    static library files. Browsing contributes neither weights, anchors,
+    display metadata nor relationships.
     """
     return _build_profile(conn, now=now, half_life_days=half_life_days, feed_only=True)
 
@@ -305,11 +354,13 @@ def _build_profile(
             source = "save" if keep else "pass"
             counts[source] += 1
             factor = decay(judgment["at"])
-            weight = (4.0 if keep else -2.0) * factor
+            keep_factor = max(0.35, factor)
+            weight = 4.0 * keep_factor if keep else -2.5 * factor
             add("artist", judgment["artist"], weight, source, judgment["at"])
             labels = judgment["labels"]
             for label in labels:
-                add("label", label, (2.0 if keep else -1.0) * factor / len(labels), source, judgment["at"])
+                add("label", label, (2.0 * keep_factor if keep else -1.25 * factor) / len(labels),
+                    source, judgment["at"])
                 edge("artist", judgment["artist"], "label", label)
             if keep and judgment["artist"] and judgment["title"]:
                 anchors.append(Anchor(judgment["artist"], judgment["title"], judgment["track_id"],
@@ -325,13 +376,34 @@ def _build_profile(
                 add(lead["type"], lead["value"], 0.75 * lead["appearances"] * decay(lead["last_seen"]),
                     "lead", lead["last_seen"])
 
+    album_sets: dict[tuple[str, str], set[str]] = defaultdict(set)
+    if feed_only:
+        for track in tracks:
+            album = " ".join(str(track.get("album") or "").casefold().split())
+            if not album:
+                continue
+            a_key = normalize_artist(track.get("artist") or "")
+            if a_key:
+                album_sets[("artist", a_key)].add(album)
+            l_key = normalize_artist(track.get("label") or "")
+            if l_key:
+                album_sets[("label", l_key)].add(album)
+
     for signal in db.rows("taste_signals"):
         kind = signal["signal_type"]
         if kind not in ("artist", "label"):
             continue
         counts["library"] += 1
         track_count = max(0, signal["track_count"] or 0)
-        weight = math.log1p(track_count) * (0.5 + (signal["recency_score_365d"] or 0.0))
+        if feed_only:
+            capped_count = min(track_count, 40)
+            sig_key = (kind, normalize_artist(signal["signal_value"] or ""))
+            album_count = len(album_sets.get(sig_key, ()))
+            weight = math.log1p(capped_count) * (
+                0.5 + 0.15 * math.log1p(album_count) + (signal["recency_score_365d"] or 0.0)
+            )
+        else:
+            weight = math.log1p(track_count) * (0.5 + (signal["recency_score_365d"] or 0.0))
         add(kind, signal["signal_value"], weight, "library", signal["latest_mtime"])
 
     owned_by_artist: dict[str, list[dict]] = defaultdict(list)
@@ -341,6 +413,8 @@ def _build_profile(
         edge("artist", track["artist"], "label", track["label"])
         key = normalize_artist(track["artist"] or "")
         if key and track["title"]:
+            if feed_only and track.get("label") and ("label", normalize_artist(track["label"])) in muted:
+                continue
             owned_by_artist[key].append(track)
     # A few owned tracks per library artist become anchors (playlists dig from
     # them; ids are resolved later when the scan did not verify them), sharing
@@ -400,10 +474,15 @@ def _build_profile(
         if per_artist[artist_key] < ANCHORS_PER_ARTIST:
             per_artist[artist_key] += 1
             capped.append(anchor)
-    anchors = capped
+    if feed_only:
+        keep_anchors = [a for a in capped if a.source == "save"]
+        other_anchors = [a for a in capped if a.source != "save"]
+        final_anchors = keep_anchors + other_anchors[:max(0, 200 - len(keep_anchors))]
+    else:
+        final_anchors = capped[:200]
     edges = [Edge(*key, weight) for key, weight in edge_weights.items()]
     edges.sort(key=lambda item: (-item.weight, item.source_key, item.target_key,
                                 item.source_kind, item.target_kind, item.kind))
     stats = {"counts_per_source": counts, "sessions": len(sessions), "saves": counts["save"],
              "passes": counts["pass"], "library_tracks": len(tracks), "generated_at": generated_at}
-    return Profile(generated_at, retained, anchors[:200], edges, stats)
+    return Profile(generated_at, retained, final_anchors, edges, stats)

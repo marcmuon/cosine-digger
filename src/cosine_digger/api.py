@@ -608,7 +608,7 @@ def export(picks: list[Pick], name: str, *, sink=None, conn: sqlite3.Connection 
            description: str = "Made by cosine-digger", drop_served: bool = False,
            recheck: Callable[[list[Pick]], list[Pick]] | None = None,
            key: str | None = None, record_served: bool = True,
-           target: str | None = None):
+           target: str | None = None, served_since: str | None = None):
     """Replace the named private YouTube Music playlist with these picks.
 
     With ``conn``, the picks go into the served ledger before the write, so no
@@ -635,7 +635,7 @@ def export(picks: list[Pick], name: str, *, sink=None, conn: sqlite3.Connection 
         try:
             return export(picks, name, conn=own, description=description,
                           drop_served=drop_served, recheck=recheck, key=key, record_served=record_served,
-                          target=target)
+                          target=target, served_since=served_since)
         finally:
             own.close()
     playable = [p for p in picks if p.track.video_id]
@@ -668,7 +668,7 @@ def export(picks: list[Pick], name: str, *, sink=None, conn: sqlite3.Connection 
                         if drop_served or recheck:
                             kept = playable
                             if drop_served:
-                                served = storage.served_keys(conn)
+                                served = storage.served_keys(conn, since=served_since)
                                 kept = [p for p in kept if p.track.id not in served and p.track.video_id not in served]
                             if recheck:
                                 allowed = {id(p) for p in recheck(kept)}
@@ -701,16 +701,18 @@ def export(picks: list[Pick], name: str, *, sink=None, conn: sqlite3.Connection 
             if conn is not None and record_served and (report.substituted or report.inserted):
                 # YouTube stored some songs under another id, or put another
                 # recording in a declined song's place: never serve those either.
+                # Store substituted video ids under yt:<new> with the same batch
+                # timestamp so the original track_id is not duplicated in served_ledger.
                 by_video = {p.track.video_id: p for p in playable}
                 storage.record_served(conn, name, [
-                    {"track_id": by_video[old].track.id, "video_id": new,
+                    {"track_id": f"yt:{new}", "video_id": new,
                      "artist": by_video[old].track.artist, "title": by_video[old].track.track or by_video[old].track.name}
                     for old, new in report.substituted.items() if old in by_video
                 ] + [
                     {"track_id": f"yt:{item['video_id']}", "video_id": item["video_id"],
                      "artist": item["artist"] or None, "title": item["title"] or None}
                     for item in report.inserted
-                ])
+                ], served_at=served_at)
             return report
     except (YouTubeExportError, YouTubeAuthMissing, LockTimeout):
         raise

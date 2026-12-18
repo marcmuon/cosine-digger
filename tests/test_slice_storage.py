@@ -20,7 +20,8 @@ from cosine_digger.slice_types import (
 from fixtures.pre_relaunch_db import build_pre_relaunch_db
 
 SLICE_TABLES = {"digs", "steps", "step_picks", "step_hubs", "judgments", "heard",
-                "slice_jobs", "slice_events", "judgment_controls"}
+                "slice_jobs", "slice_events", "judgment_controls",
+                "keep_neighbor_fetches", "keep_neighbors", "feed_runs", "feed_run_tracks"}
 
 
 @contextmanager
@@ -204,7 +205,7 @@ def test_populated_v3_upgrade_and_repeat_leave_all_legacy_schema_and_content_unc
         assert conn.execute("SELECT json_valid('{}')").fetchone()[0] == 1
         before = legacy_snapshot(conn)
         storage.migrate(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
         assert legacy_snapshot(conn) == before
         schema = conn.execute("SELECT * FROM sqlite_master ORDER BY type,name").fetchall()
@@ -245,7 +246,7 @@ def test_failed_v4_rolls_back_all_ddl_and_version_and_retry_succeeds(tmp_path, a
         assert not SLICE_TABLES & {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
         assert legacy_snapshot(conn) == before
         storage.migrate(conn)
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
         assert legacy_snapshot(conn) == before
 
 

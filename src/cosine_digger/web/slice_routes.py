@@ -12,13 +12,13 @@ from urllib.parse import parse_qs, urlsplit
 from fastapi import HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
-from .. import api, storage, youtube
+from .. import api, keep_bridges, storage, youtube
 from ..client import CosineClientError, CosineHTTPError, CosineKeyMissing, failure
 from ..config import usable_key
 from ..slice_types import MoveKind, Point, StepIdentity
+from .keeps_map import keeps_map
 from .slice_jobs import SliceRuntime
-from .slice_library import (connections_library, digs_library, keeps_library, label_overview,
-                            run_label_enrichment)
+from .slice_library import digs_library, keeps_library, label_overview, run_label_enrichment
 
 
 class Body(BaseModel):
@@ -102,6 +102,16 @@ class EnrichmentBody(Body):
 
 class EmptyBody(Body):
     pass
+
+
+class KeepBridgesSyncBody(Body):
+    force: bool = False
+    before: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class MuteBody(Body):
+    lead_type: Literal["artist", "label"]
+    lead_value: str = Field(min_length=1, max_length=300)
 
 
 def _link(url: str) -> str:
@@ -481,9 +491,51 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
         operation = "retry" if body.retry_step_id else "rerun" if body.rerun_of else "move"
         return submit(request, body, operation, create)
 
+    def _resolve_keep_cosine_id(conn, track_key: str, step_id: str) -> str | None:
+        row = conn.execute(
+            "SELECT cosine_id FROM step_picks WHERE step_id=? AND track_key=? LIMIT 1",
+            (step_id, track_key),
+        ).fetchone()
+        if row and row[0] and not str(row[0]).startswith("yt:"):
+            return row[0]
+        if step_id.startswith("feed:"):
+            raw_id = step_id.split(":", 1)[1]
+            if raw_id.isascii() and raw_id.isdecimal():
+                row = conn.execute(
+                    "SELECT track_id FROM feed_run_tracks WHERE run_id=? AND track_key=? LIMIT 1",
+                    (int(raw_id), track_key),
+                ).fetchone()
+                if row and row[0] and not str(row[0]).startswith("yt:"):
+                    return row[0]
+        row = conn.execute(
+            "SELECT neighbor_id FROM keep_neighbors WHERE neighbor_key=? ORDER BY score DESC LIMIT 1",
+            (track_key,),
+        ).fetchone()
+        if row and row[0] and not str(row[0]).startswith("yt:"):
+            return row[0]
+        row = conn.execute(
+            "SELECT cosine_id FROM step_picks WHERE track_key=? LIMIT 1",
+            (track_key,),
+        ).fetchone()
+        if row and row[0] and not str(row[0]).startswith("yt:"):
+            return row[0]
+        return None
+
     @app.put("/api/judgments/{track_key:path}")
     def judgment_put(track_key: str, body: PutJudgment):
-        return write(lambda conn: storage.change_judgment(conn, track_key=track_key, **body.model_dump()))
+        cosine_id = None
+
+        def do_put(conn):
+            nonlocal cosine_id
+            result = storage.change_judgment(conn, track_key=track_key, **body.model_dump())
+            if body.verdict == "keep" and result["effective"]["verdict"] == "keep":
+                cosine_id = _resolve_keep_cosine_id(conn, track_key, body.step_id)
+            return result
+
+        result = write(do_put)
+        if cosine_id:
+            runtime.cache_keep_neighbors_async(track_key, cosine_id)
+        return result
 
     @app.delete("/api/judgments/{track_key:path}")
     def judgment_delete(track_key: str, body: DeleteJudgment):
@@ -505,9 +557,47 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
     def library_keeps():
         return read(keeps_library)
 
-    @app.get("/api/library/connections")
-    def library_connections():
-        return read(connections_library)
+    @app.get("/api/library/keeps/map")
+    def library_keeps_map():
+        return read(keeps_map)
+
+    @app.get("/api/library/keep-bridges")
+    def library_keep_bridges(limit: int = Query(30, ge=1, le=100), include_served: bool = True):
+        config = get_config()
+        return read(lambda conn: keep_bridges.compute_keep_bridges(
+            conn, limit=limit, include_served=include_served, youtube_target=config.youtube_target,
+        ))
+
+    @app.post("/api/library/keep-bridges/sync")
+    def library_keep_bridges_sync(body: KeepBridgesSyncBody):
+        config = get_config()
+        try:
+            if not usable_key(config.cosine_token, "COSINE_API_TOKEN"):
+                raise HTTPException(422, "Add your cosine.club key in Setup to sync keep neighbors.")
+        except ValueError:
+            raise HTTPException(422, "Your cosine.club key has a space or line break in it. Fix it in Setup.") from None
+        with closing(client_factory(config)) as client:
+            report, failure_exc = keep_bridges.sync_keep_neighbors(
+                config.db_path, client, force=body.force, before=body.before, redact=redact,
+            )
+        error_msg = None
+        if failure_exc is not None:
+            note = _search_note(failure_exc)
+            error_msg = note["message"]
+            if report["fetched"] == 0 and report["unknown"] == 0:
+                raise HTTPException(503, error_msg)
+        bridges = read(lambda conn: keep_bridges.compute_keep_bridges(
+            conn, youtube_target=config.youtube_target,
+        ))
+        return redact({"report": report, "error": error_msg, "bridges": bridges})
+
+    @app.post("/api/library/mutes")
+    def library_mute_add(body: MuteBody):
+        return write(lambda conn: storage.add_muted_lead(conn, body.lead_type, body.lead_value))
+
+    @app.delete("/api/library/mutes")
+    def library_mute_delete(body: MuteBody):
+        return write(lambda conn: {"removed": storage.remove_muted_lead(conn, body.lead_type, body.lead_value)})
 
     @app.post("/api/library/labels/enrich")
     def enrich(body: EnrichmentBody):

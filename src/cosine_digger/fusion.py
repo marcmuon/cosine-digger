@@ -159,14 +159,15 @@ def score_rrf_batch(
     *,
     k: int = 60,
     seed_rank_lists: dict[str, list[str]] | None = None,
+    seed_priors: dict[str, float] | None = None,
     **_context: Any,
 ) -> dict[str, float]:
-    """RRF scorer: sum(1 / (k + rank)) for each seed that found the track.
+    """RRF scorer: sum(prior / (k + rank)) for each seed that found the track.
 
-    Pure rank-based fusion. Ignores raw similarity scores.
-    Rank is the post-filter position in the API results (after dropping
-    score=None entries). The API returns results sorted by similarity,
-    so position in the returned list IS the rank.
+    Pure rank-based fusion (with optional per-seed prior weights). Ignores raw
+    similarity scores. Rank is the post-filter position in the API results
+    (after dropping score=None entries). The API returns results sorted by
+    similarity, so position in the returned list IS the rank.
     Returns raw scores (caller normalizes).
     """
     if seed_rank_lists is None:
@@ -189,7 +190,8 @@ def score_rrf_batch(
             else:
                 # Fallback: one past the last known rank for this seed
                 rank = len(rank_lookup.get(seed_id, {}))
-            rrf_sum += 1.0 / (k + rank)
+            prior = seed_priors.get(seed_id, 1.0) if seed_priors else 1.0
+            rrf_sum += prior / (k + rank)
         raw_scores[cid] = rrf_sum
 
     return raw_scores
@@ -292,6 +294,9 @@ def fuse_similar_tracks(
     normalize: bool = True,
     exclude_track_ids: set[str] | None = None,
     seed_groups: dict[str, str] | None = None,
+    dedupe_artists: bool = True,
+    seed_priors: dict[str, float] | None = None,
+    min_similarity: float | None = None,
     **api_filters,
 ) -> list[RankedTrack]:
     """
@@ -328,8 +333,15 @@ def fuse_similar_tracks(
 
     # ---- Collect candidates ----
     responses = ordered_map(lambda sid: client.similar(sid, limit=limit_per_seed, **api_filters), seed_ids)
-    lists = {sid: [t for t in response.similar_tracks if t.score is not None and t.id not in seed_id_set]
-             for sid, response in zip(seed_ids, responses)}
+    lists = {
+        sid: [
+            t for t in response.similar_tracks
+            if t.score is not None
+            and t.id not in seed_id_set
+            and (min_similarity is None or t.score >= min_similarity)
+        ]
+        for sid, response in zip(seed_ids, responses)
+    }
     if seed_groups:
         lists = merge_anchor_lists(lists, seed_groups, limit_per_seed)
     candidates: dict[str, dict[str, Any]] = {}
@@ -358,6 +370,7 @@ def fuse_similar_tracks(
         seed_weights,
         match_bonus=match_bonus,
         seed_rank_lists=seed_rank_lists,
+        seed_priors=seed_priors,
     )
 
     # ---- Normalize scores to [0, 1] ----
@@ -401,6 +414,8 @@ def fuse_similar_tracks(
     ranked.sort(key=lambda item: item.final_score, reverse=True)
 
     # ---- Artist deduplication ----
+    if not dedupe_artists:
+        return ranked
     seen_artists: set[str] = set()
     deduped: list[RankedTrack] = []
     for item in ranked:

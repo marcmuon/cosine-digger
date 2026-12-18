@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import random
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 import httpx
 
@@ -247,7 +248,147 @@ def find_fresh(
     return finds, diagnostics
 
 
-def save_finds(conn: sqlite3.Connection, query: str, finds: list[FreshFind]) -> None:
+def select_fresh_queries(
+    profile: Any,
+    conn: sqlite3.Connection,
+    rng: random.Random,
+    *,
+    max_queries: int,
+    now: datetime | None = None,
+    cooldown_days: int = 7,
+) -> list[tuple[str, str, str]]:
+    """Sample rotated Exa queries from the top 25 labels and top 25 artists,
+    boosting Keep-derived entities and skipping anything queried in the last
+    ``cooldown_days`` days.
+
+    Returns ``(query_text, kind, entity_name)`` tuples up to ``max_queries``.
+    """
+    from . import storage
+
+    if max_queries <= 0:
+        return []
+    ref = now or datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    ref_ts = ref.timestamp()
+    cutoff_iso = (ref - timedelta(days=cooldown_days)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    recent_queries: set[str] = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='fresh_finds'").fetchone():
+        for (q,) in conn.execute("SELECT DISTINCT query FROM fresh_finds WHERE found_at >= ?", (cutoff_iso,)):
+            if q:
+                recent_queries.add(_fold(q))
+
+    def build_pool(kind: str, template: str) -> list[tuple[str, str, str, float]]:
+        items: list[tuple[str, str, str, float]] = []
+        for entity in profile.top(kind, 25):
+            name = " ".join((entity.name or "").split())
+            if not name:
+                continue
+            cache_key = f"exa-query:{kind}:{entity.key}"
+            if storage.cache_get(conn, cache_key, now=ref_ts) is not None:
+                continue
+            tag_fold = _fold(f"{kind}:{name}")
+            name_fold = _fold(name)
+            if any(q == tag_fold or name_fold in q for q in recent_queries):
+                continue
+            boost = 1.8 if "save" in (entity.sources or {}) else 1.0
+            weight = max(float(entity.weight), 0.1) * boost
+            items.append((template.format(name), kind, name, weight))
+        # Weighted sampling without replacement (Efraimidis-Spirakis keys).
+        items.sort(key=lambda item: rng.random() ** (1.0 / max(item[3], 1e-6)), reverse=True)
+        return items
+
+    labels = build_pool("label", "new release on {} records")
+    artists = build_pool("artist", "{} new album OR new EP")
+    selected: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for lbl, art in zip_longest(labels, artists):
+        for candidate in (lbl, art):
+            if candidate is None:
+                continue
+            query_text, kind, name, _ = candidate
+            key = _fold(query_text)
+            if key in seen:
+                continue
+            seen.add(key)
+            selected.append((query_text, kind, name))
+            if len(selected) >= max_queries:
+                return selected
+    return selected
+
+
+def record_fresh_query(
+    conn: sqlite3.Connection, kind: str, entity_name: str, *, cooldown_days: int = 7,
+) -> None:
+    """Record an Exa query entity in ``http_cache`` so it cools down for ``cooldown_days``."""
+    from . import storage
+    from .taste import normalize_artist
+
+    key = normalize_artist(entity_name or "")
+    if not key:
+        return
+    storage.cache_put(conn, f"exa-query:{kind}:{key}", "1", max(1, cooldown_days) * 86400)
+
+
+def find_fresh_queries(
+    query_specs: list[tuple[str, str, str]], *, api_key: str | None,
+    client: CosineClient, ytmusic_search: Callable[[str], list[dict]] | None = None,
+    max_finds: int = 10, http=None,
+) -> tuple[list[tuple[FreshFind, str]], dict]:
+    """Run explicit ``(query, kind, entity_name)`` specs and pair each find with ``f'{kind}:{entity_name}'``."""
+    if not api_key:
+        return [], {"skipped": "no EXA_API_KEY"}
+    diagnostics: dict = {"queries": [], "errors": [], "unresolved": []}
+    finds: list[tuple[FreshFind, str]] = []
+    seen: set[tuple[str, str]] = set()
+    if max_finds <= 0:
+        return finds, diagnostics
+    for query, kind, entity_name in query_specs:
+        diagnostics["queries"].append(query)
+        results = exa_search(query, api_key=api_key, http=http)
+        diagnostics["errors"].extend(results.diagnostics)
+        tag = f"{kind}:{entity_name}"
+        for result in results:
+            try:
+                candidates = extract_candidates(result)
+            except Exception as exc:
+                diagnostics["errors"].append({
+                    "query": query, "stage": "extract", "error": f"{type(exc).__name__}: {scrub(str(exc))[:300]}",
+                })
+                continue
+            for artist, title in candidates:
+                key = (_fold(artist), _fold(title))
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    find = resolve_candidate(artist, title, client, ytmusic_search=ytmusic_search)
+                except Exception as exc:
+                    diagnostics["errors"].append({
+                        "query": query, "stage": "resolve", "artist": artist, "title": title,
+                        "error": f"{type(exc).__name__}: {scrub(str(exc))[:300]}",
+                    })
+                    continue
+                if find is None:
+                    diagnostics["unresolved"].append({"artist": artist, "title": title})
+                    continue
+                find.source_url = result.get("url") or ""
+                find.source_title = result.get("title") or ""
+                find.published = result.get("publishedDate")
+                finds.append((find, tag))
+                if len(finds) >= max_finds:
+                    return finds, diagnostics
+    return finds, diagnostics
+
+
+def save_finds(
+    conn: sqlite3.Connection,
+    query: str,
+    finds: list[FreshFind],
+    *,
+    query_map: dict[int, str] | None = None,
+) -> None:
     """Persist finds using the existing source/artist/title uniqueness constraint."""
     found_at = datetime.now(timezone.utc).isoformat()
     with conn:
@@ -256,6 +397,6 @@ def save_finds(conn: sqlite3.Connection, query: str, finds: list[FreshFind]) -> 
                (query, source_url, artist, title, track_id, video_id, found_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(source_url, artist, title) DO NOTHING""",
-            [(query, find.source_url, find.artist, find.title, find.track_id,
-              find.video_id, found_at) for find in finds],
+            [(query_map.get(i, query) if query_map else query, find.source_url, find.artist, find.title,
+              find.track_id, find.video_id, found_at) for i, find in enumerate(finds)],
         )

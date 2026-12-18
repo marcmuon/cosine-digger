@@ -48,6 +48,42 @@ function outcome(result, dryRun, yt) {
   if (report.verified === true) return {tone: 'ok', label: 'Verified'};
   return {tone: 'warn', label: 'Written', warning: "The export report doesn't say whether the playlist was checked."};
 }
+function sourceMixText(sources, tracks) {
+  const s = sources && typeof sources === 'object' ? sources : {};
+  const counts = {
+    similar: s.picked_similar ?? tracks.filter((t) => t.source === 'similar').length,
+    chain: s.picked_chain ?? tracks.filter((t) => t.source === 'chain').length,
+    bridge: s.picked_bridge ?? tracks.filter((t) => t.source === 'bridge').length,
+    fresh: s.picked_fresh ?? tracks.filter((t) => t.source === 'fresh').length,
+  };
+  return [
+    counts.similar && `${counts.similar} similar`,
+    counts.chain && `${counts.chain} Discogs`,
+    counts.bridge && `${counts.bridge} bridge`,
+    counts.fresh && `${counts.fresh} fresh`,
+  ].filter(Boolean).join(' · ');
+}
+function trackKeyOf(track) {
+  if (track.track_key) return track.track_key;
+  return `${(track.artist || '').trim().toLowerCase()}|${(track.title || '').trim().toLowerCase()}`;
+}
+function trackPointOf(track) {
+  if (track.point) return track.point;
+  const key = trackKeyOf(track);
+  const tid = track.cosine_id || (track.id && !String(track.id).startsWith('yt:') ? track.id : null);
+  const name = track.artist ? `${track.artist} - ${track.title}` : (track.title || key);
+  return {
+    point_id: `track:${key}`,
+    kind: 'track',
+    name,
+    track_key: key,
+    artist: track.artist || null,
+    title: track.title || null,
+    cosine_id: tid,
+    video_id: track.video_id || null,
+    indexed: tid ? true : null,
+  };
+}
 
 /** Cards are persistent render caches; the store/legacy adapter owns every job. */
 export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
@@ -71,6 +107,32 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
     localTime, h('div', {class: 'lcd__readout'}, nextDaily, nextWeekly));
   root.querySelector('.page__head').after(schedule);
   let destroyed = false, refreshing = false;
+
+  // "Near your keeps" playable smart crate mounted below the Daily/Weekly cards.
+  const bridgeBadge = h('span', {class: 'badge', 'data-slot': 'bridge-badge'}, '—');
+  const bridgeStatus = h('span', {class: 'bridges__status', 'data-slot': 'bridge-status'});
+  const bridgeSyncBtn = h('button', {
+    type: 'button', class: 'btn btn--small', 'data-action': 'sync-keep-bridges', hidden: true,
+    onclick: () => store.actions.syncKeepBridges(),
+  }, 'Sync keeps');
+  const bridgeServedToggle = h('input', {
+    type: 'checkbox', id: 'bridges-hide-served',
+    onchange: (e) => store.actions.loadKeepBridges({silent: true, includeServed: !e.target.checked}),
+  });
+  const bridgeServedLabel = h('label', {class: 'bridges__toggle'}, bridgeServedToggle, ' Hide served');
+  const bridgeList = h('div', {class: 'bridges__list', 'data-slot': 'bridge-list'});
+  const bridgePanel = h('section', {
+    id: 'keep-bridges-panel', class: 'panel bridges-panel', 'aria-labelledby': 'bridges-title',
+  },
+    h('header', {class: 'panel__bar'},
+      h('h3', {class: 'panel__title', id: 'bridges-title'}, 'Near your keeps'),
+      bridgeBadge),
+    h('div', {class: 'panel__body'},
+      h('div', {class: 'bridges__bar'},
+        h('p', {class: 'bridges__lede'}, 'Unheard tracks sitting close to 2+ of your keeps in cosine.club space.'),
+        h('div', {class: 'bridges__controls'}, bridgeStatus, bridgeSyncBtn, bridgeServedLabel)),
+      bridgeList));
+  wrap.after(bridgePanel);
 
   function alert(node, message) {
     node.textContent = message || '';
@@ -97,7 +159,6 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
     return problem ? text(problem === 'rejected' ? 'S-SET-YT-REJECTED' : 'S-FEEDS-LOGIN-MISSING', {service: yt.name}) : message;
   }
   function connectYouTube(card) {
-    // Opens Setup's YouTube card with its headers field ready.
     store.actions.openRoute({page: 'setup'}).then(() => {
       if (mounts.ytForm.hidden) mounts.ytConnect.click();
       else mounts.ytHeaders.focus();
@@ -107,39 +168,238 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
     const href = safeUrl(url);
     return href ? h('a', {class: 'btn btn--yt', href, target: '_blank', rel: 'noopener', ...attrs}, label) : null;
   }
-  function trackRow(track, index, yt) {
-    const actions = h('div', {class: 'pick__actions'});
+
+  function buildTrackRow(s, track, index, tracks, {stepId, sourceLabel, yt, canJudge = true, extraLine = null, badgeText = null}) {
+    const key = trackKeyOf(track);
+    const label = track.artist ? `${track.artist} - ${track.title}` : (track.title || key);
+    const judgment = selectors.effectiveJudgment(s, key);
+    const kept = judgment.verdict === 'keep';
+    const passed = judgment.verdict === 'pass';
+    const isPlaying = s.player.state === 'playing' && s.player.current?.trackKey === key;
+    const isCurrent = s.player.state !== 'idle' && s.player.current?.trackKey === key;
+    const playBtn = track.video_id ? h('button', {
+      type: 'button',
+      class: 'btn btn--small feed-act' + (isCurrent ? ' is-playing' : ''),
+      'data-action': 'feed-play',
+      'aria-label': `${isPlaying ? 'Pause' : 'Play'} ${label}`,
+      title: isPlaying ? 'Pause' : 'Play in Digger',
+      onclick: () => store.actions.playTrackList(tracks, index, {sourceLabel, route: {page: 'feeds'}, stepId}),
+    }, isPlaying ? '❚❚' : '▶') : null;
+
+    const actions = h('div', {class: 'pick__actions feed-row__actions'});
     if (track.source) actions.append(h('span', {class: 'src-tag src-tag--' + track.source}, track.source));
-    actions.append(externalLink(track.youtube_url, `▶ ${yt.short}`, {class: 'btn btn--small btn--yt',
-      'aria-label': `Open ${track.artist} - ${track.title} in ${yt.name}`}) ||
-      h('span', {class: 'pick__noyt', title: `No ${yt.name} match for this track`}, 'No YT match'));
-    return h('li', {class: 'pick', 'data-track-id': track.id},
+    if (badgeText) actions.append(h('span', {class: 'badge badge--muted'}, badgeText));
+    if (playBtn) actions.append(playBtn);
+    if (canJudge && stepId) {
+      actions.append(
+        h('button', {
+          type: 'button',
+          class: 'btn btn--small feed-act' + (kept ? ' is-kept' : ''),
+          'data-action': 'feed-keep',
+          'aria-pressed': String(kept),
+          title: kept ? 'Undo keep' : 'Keep track',
+          onclick: () => store.actions.judge({trackKey: key, stepId, verdict: 'keep', mode: 'toggle', label}),
+        }, kept ? 'Kept' : 'Keep'),
+        h('button', {
+          type: 'button',
+          class: 'btn btn--small feed-act' + (passed ? ' is-passed' : ''),
+          'data-action': 'feed-pass',
+          'aria-pressed': String(passed),
+          title: passed ? 'Undo pass' : 'Pass track',
+          onclick: () => store.actions.judge({trackKey: key, stepId, verdict: 'pass', mode: 'toggle', label}),
+        }, passed ? 'Passed' : 'Pass'),
+      );
+    }
+    if (track.artist) {
+      actions.append(h('button', {
+        type: 'button',
+        class: 'btn btn--small feed-act' + (track.muted ? ' is-muted' : ''),
+        'data-action': 'feed-mute',
+        disabled: !!track.muted,
+        title: track.muted ? `${track.artist} is muted` : `Mute artist ${track.artist}`,
+        onclick: () => store.actions.muteLead({leadType: 'artist', leadValue: track.artist}),
+      }, track.muted ? 'Muted' : 'Mute'));
+    }
+    actions.append(h('button', {
+      type: 'button',
+      class: 'btn btn--small feed-act',
+      'data-action': 'feed-dig',
+      title: `Start a dig from ${label}`,
+      onclick: () => store.actions.openNewDig({chips: [trackPointOf(track)]}),
+    }, 'Dig →'));
+    const ext = externalLink(track.youtube_url || (track.video_id ? yt.watchUrl(track.video_id) : null), `▶ ${yt.short}`, {
+      class: 'btn btn--small btn--yt feed-act',
+      'aria-label': `Open ${label} in ${yt.name}`,
+    });
+    if (ext) actions.append(ext);
+    else if (!track.video_id) actions.append(h('span', {class: 'pick__noyt', title: `No ${yt.name} match`}, 'No YT'));
+
+    const metaParts = [
+      track.max_sim != null && `SIM ${Number(track.max_sim).toFixed(2)}`,
+      track.hop > 0 && `HOP ${track.hop}`,
+      track.label && `LABEL ${track.label}`,
+    ].filter(Boolean);
+    return h('li', {
+      class: 'pick feed-pick' + (kept ? ' is-kept' : '') + (passed ? ' is-passed' : '') + (isCurrent ? ' is-playing' : ''),
+      'data-track-id': track.id || key,
+      'data-track-key': key,
+    },
       h('span', {class: 'pick__n', 'aria-hidden': 'true'}, String(index + 1).padStart(2, '0')),
       h('div', {class: 'pick__main'},
         h('p', {class: 'pick__title'}, h('b', {}, track.artist || 'Unknown artist'), ' - ', track.title || 'Untitled'),
-        track.why && h('p', {class: 'pick__why'}, track.why),
-        (track.hop > 0 || track.label) && h('p', {class: 'pick__meta'},
-          [track.hop > 0 && `HOP ${track.hop}`, track.label && `LABEL ${track.label}`].filter(Boolean).join(' · '))), actions);
+        (extraLine || track.why) && h('p', {class: 'pick__why'}, extraLine || track.why),
+        metaParts.length > 0 && h('p', {class: 'pick__meta'}, metaParts.join(' · '))),
+      actions);
   }
-  function renderResult(card, result, yt = youtubeTarget(store.getState().ui.settings)) {
+
+  function anchorsBlock(anchors, dropped) {
+    const list = Array.isArray(anchors) ? anchors : [];
+    const dropObj = dropped && typeof dropped === 'object' ? dropped : {};
+    const dropParts = Object.entries(dropObj).filter(([, v]) => Number(v) > 0).map(([k, v]) => `${v} ${k}`);
+    if (!list.length && !dropParts.length) return null;
+    const keepAnchors = list.filter((a) => a.source === 'keep');
+    const libAnchors = list.filter((a) => a.source !== 'keep');
+    const summaryText = `Anchors & filtering (${keepAnchors.length} keep · ${libAnchors.length} library${dropParts.length ? ' · ' + dropParts.join(', ') + ' dropped' : ''})`;
+    return h('details', {class: 'plcard__details'},
+      h('summary', {class: 'plcard__details-summary'}, summaryText),
+      h('div', {class: 'plcard__details-body'},
+        list.length > 0 && h('ul', {class: 'plcard__anchors'}, list.map((a) =>
+          h('li', {},
+            h('span', {class: 'src-tag src-tag--' + (a.source === 'keep' ? 'keep' : 'similar')}, a.source || 'library'),
+            ' ',
+            h('b', {}, a.artist || ''),
+            a.title ? ` - ${a.title}` : '',
+            a.weight != null ? ` (${Number(a.weight).toFixed(1)})` : ''))),
+        dropParts.length > 0 && h('p', {class: 'plcard__dropped'}, 'Filtered out: ' + dropParts.join(' · '))));
+  }
+
+  function renderRunView(s, card, {tracks, sources, anchors, dropped, warnings, status, subtitle, playlistUrl, stepId, canJudge, yt}) {
+    const mix = sourceMixText(sources, tracks);
+    const openBtn = playlistUrl ? externalLink(playlistUrl, '▶ Open', {class: 'btn btn--small btn--yt'}) : null;
+    card.result.replaceChildren(...[
+      h('div', {class: 'plcard__summary'},
+        status && h('span', {class: 'badge badge--' + status.tone}, status.label),
+        h('span', {}, `${tracks.length} track${tracks.length === 1 ? '' : 's'}${subtitle ? ' · ' + subtitle : ''}`),
+        mix && h('span', {class: 'plcard__mix'}, mix),
+        openBtn),
+      status?.error && h('div', {class: 'alert', role: 'alert'}, loginText(status.error, card, yt)),
+      status?.warning && h('div', {class: 'alert alert--warn', role: 'status'}, status.warning),
+      ...(warnings || []).map((warning) => h('div', {class: 'alert alert--warn'}, warning)),
+      anchorsBlock(anchors, dropped),
+      tracks.length ? h('ol', {class: 'picks plcard__tracks', 'aria-label': `${card.spec.title} tracks`},
+        tracks.map((track, index) => buildTrackRow(s, track, index, tracks, {
+          stepId, sourceLabel: card.spec.title, yt, canJudge,
+        }))) : h('p', {class: 'empty-note'}, status?.empty || 'No tracks came back.'),
+    ].filter(Boolean));
+    card.result.hidden = false;
+  }
+
+  function renderResult(s, card, result, yt = youtubeTarget(s.ui.settings)) {
     const dryRun = card.el.dataset.dryRun === 'true', status = outcome(result, dryRun, yt);
     const tracks = Array.isArray(result.tracks) ? result.tracks : [], report = result.export;
     const counts = !dryRun && report ? exportCounts(report) : [];
     if (!dryRun && Array.isArray(report?.added)) counts.unshift(
-      `${report.added.length}${Array.isArray(report.requested) ? '/' + report.requested.length : ''} tracks in the playlist`);
-    card.result.replaceChildren(...[
-      h('div', {class: 'plcard__summary'}, h('span', {class: 'badge badge--' + status.tone}, status.label),
-        h('span', {}, `${tracks.length} track${tracks.length === 1 ? '' : 's'}${result.date ? ' · ' + result.date : ''}`),
-        counts.length ? h('span', {}, counts.join(' · ')) : null,
-        !dryRun && externalLink(result.playlist_url || report?.playlist_url, '▶ Open', {class: 'btn btn--small btn--yt'})),
-      status.error && h('div', {class: 'alert', role: 'alert'}, loginText(status.error, card, yt)),
-      status.warning && h('div', {class: 'alert alert--warn', role: 'status'}, status.warning),
-      ...(result.warnings || []).map((warning) => h('div', {class: 'alert alert--warn'}, warning)),
-      tracks.length ? h('ol', {class: 'picks plcard__tracks', 'aria-label': `${card.spec.title} tracks`}, tracks.map((track, index) => trackRow(track, index, yt))) :
-        h('p', {class: 'empty-note'}, status.empty || 'No tracks came back.')].filter(Boolean));
-    card.result.hidden = false;
+      `${report.added.length}${Array.isArray(report.requested) ? '/' + report.requested.length : ''} in playlist`);
+    const subtitle = [result.date, counts.join(' · ')].filter(Boolean).join(' · ');
+    const stepId = !dryRun && result.feed_run_id ? `feed:${result.feed_run_id}` : null;
+    renderRunView(s, card, {
+      tracks,
+      sources: result.sources,
+      anchors: result.anchors,
+      dropped: result.dropped,
+      warnings: result.warnings,
+      status,
+      subtitle,
+      playlistUrl: !dryRun ? (result.playlist_url || report?.playlist_url) : null,
+      stepId,
+      canJudge: !!stepId,
+      yt,
+    });
     return status;
   }
+
+  function renderPersistedRun(s, card, latestRun, yt) {
+    const tracks = Array.isArray(latestRun?.tracks) ? latestRun.tracks : [];
+    if (!tracks.length) {
+      card.result.hidden = true;
+      return;
+    }
+    const subtitle = latestRun.ran_at ? lastWhen(latestRun.ran_at) : '';
+    renderRunView(s, card, {
+      tracks,
+      sources: latestRun.sources,
+      anchors: latestRun.anchors,
+      dropped: latestRun.dropped,
+      warnings: latestRun.warnings,
+      status: {tone: 'ok', label: 'Latest run'},
+      subtitle,
+      playlistUrl: latestRun.playlist_url,
+      stepId: `feed:${latestRun.id}`,
+      canJudge: true,
+      yt,
+    });
+  }
+
+  function renderBridges(s, yt) {
+    const b = s.ui.keepBridges || {};
+    const items = Array.isArray(b.items) ? b.items : [];
+    bridgeServedToggle.checked = b.includeServed === false;
+    bridgeBadge.className = 'badge' + (items.length ? ' badge--ok' : '');
+    bridgeBadge.textContent = b.status === 'loading' ? 'Loading…' : `${items.length} track${items.length === 1 ? '' : 's'}`;
+    if (b.keeps_total > 0) {
+      bridgeStatus.textContent = b.keeps_uncached > 0
+        ? `${b.keeps_cached}/${b.keeps_total} keeps cached`
+        : `${b.keeps_cached} keeps cached`;
+    } else {
+      bridgeStatus.textContent = 'Keep tracks in digs or feeds to unlock bridges';
+    }
+    bridgeSyncBtn.hidden = !(b.keeps_uncached > 0);
+    bridgeSyncBtn.disabled = !!b.syncing || s.ui.server !== 'up';
+    bridgeSyncBtn.textContent = b.syncing ? 'Syncing…' : `Sync ${b.keeps_uncached} keep${b.keeps_uncached === 1 ? '' : 's'}`;
+
+    const renderKey = JSON.stringify([
+      b.status, b.error, b.includeServed, b.keeps_cached, b.keeps_uncached,
+      items.map((it) => [it.track_key, selectors.effectiveJudgment(s, it.track_key).verdict,
+        s.player.state, s.player.current?.trackKey === it.track_key, it.already_served]),
+      yt.short,
+    ]);
+    if (bridgePanel.dataset.renderKey === renderKey) return;
+    bridgePanel.dataset.renderKey = renderKey;
+
+    if (b.error) {
+      bridgeList.replaceChildren(h('div', {class: 'alert', role: 'alert'}, `Couldn't load bridges: ${b.error}`));
+      return;
+    }
+    if (b.status === 'loading' && !items.length) {
+      bridgeList.replaceChildren(h('p', {class: 'empty-note'}, 'Finding tracks near your keeps…'));
+      return;
+    }
+    if (!items.length) {
+      const msg = b.keeps_total < 2
+        ? 'Keep at least 2 tracks to discover unheard bridges between them.'
+        : b.keeps_uncached > 0
+          ? 'No shared bridges cached yet. Click Sync to check cosine.club neighbors for your keeps.'
+          : 'No unheard tracks currently bridge 2+ of your keeps.';
+      bridgeList.replaceChildren(h('p', {class: 'empty-note'}, msg));
+      return;
+    }
+    const list = h('ol', {class: 'picks bridges__tracks', 'aria-label': 'Tracks near your keeps'},
+      items.map((item, index) => {
+        const matched = (item.matched_keeps || []).slice(0, 3)
+          .map((m) => `${m.title || m.artist} (${Number(m.sim).toFixed(2)})`).join(', ');
+        const extra = `Near ${item.keeps_matched} keeps: ${matched}`;
+        return buildTrackRow(s, item, index, items, {
+          stepId: 'bridge',
+          sourceLabel: 'Near your keeps',
+          yt,
+          canJudge: true,
+          extraLine: extra,
+          badgeText: item.already_served ? 'Served' : null,
+        });
+      }));
+    bridgeList.replaceChildren(list);
+  }
+
   function logLine(card, message, isError = false) {
     card.log.hidden = false;
     card.log.append(h('li', {class: isError ? 'is-err' : ''}, message));
@@ -154,6 +414,8 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
     card.log.replaceChildren();
     card.progress = null;
     card.result.hidden = true;
+    card.liveResult = null;
+    card.renderKey = null;
     card.loginProblem = null;
     alert(card.error, '');
     logLine(card, dryRun ? `Dry run: planning without writing to ${yt.name}` : 'Run: planning and writing the playlist');
@@ -167,7 +429,7 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
     }
   }
   function buildCard(spec) {
-    const card = {spec, jobId: null, progress: null, terminal: null, linkUrl: null, loginProblem: null};
+    const card = {spec, jobId: null, progress: null, terminal: null, linkUrl: null, loginProblem: null, liveResult: null, renderKey: null};
     card.badge = h('span', {class: 'badge', 'data-slot': 'badge'}, 'Loading…');
     card.size = h('div', {class: 'plcard__size', 'data-slot': 'size'});
     card.next = h('div', {class: 'plcard__next', 'data-slot': 'next'});
@@ -203,7 +465,6 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
       alert(error, s.ui.toast?.message || "Couldn't load feeds. Reconnect to the local server, then retry.");
     }
     const feeds = kinds.map(({kind}) => selectors.feedState(s, kind));
-    // Under start nothing inside Digger runs the feeds on a clock, so no next-run time shows (P14).
     const scheduled = feeds.some((feed) => feed?.scheduled === true);
     const latest = feeds.map((feed) => feed?.last_run?.finished_at).filter(dateOf)
       .sort((a, b) => dateOf(b) - dateOf(a))[0];
@@ -218,7 +479,6 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
     nextDaily.textContent = scheduled ? text('S-FEEDS-NEXT-DAILY', {'DDD HH:MM': nextWhen(feeds[0]?.next_run)}) : '';
     nextWeekly.textContent = scheduled ? text('S-FEEDS-NEXT-WEEKLY', {'DDD HH:MM': nextWhen(feeds[1]?.next_run)}) : '';
     retryWrap.hidden = error.hidden;
-    // Until a YouTube login is saved (or after one is refused), Connect replaces Run now.
     const youtube = s.ui.settings?.youtube;
     const needsLogin = !!youtube && (!youtube.saved || youtube.checked === 'rejected');
     for (const card of cards) {
@@ -254,24 +514,51 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
       card.connect.hidden = !needsLogin && !refused;
       card.connect.className = 'btn' + (needsLogin ? ' btn--go' : '');
       card.el.setAttribute('aria-busy', String(!!pending));
-      if (!feed?.job_id) continue;
-      if (card.jobId !== feed.job_id) {
-        card.jobId = feed.job_id; card.terminal = null; card.progress = feed.progress?.message ?? null;
-        card.result.hidden = true; alert(card.error, '');
-      }
-      const message = feed.progress?.message;
-      if (message && message !== card.progress) { card.progress = message; logLine(card, message); }
-      if (['done', 'error'].includes(feed.state) && card.terminal !== feed.job_id) {
-        card.terminal = feed.job_id;
-        if (feed.state === 'error') { const shown = loginText(feed.error, card, yt); alert(card.error, shown); logLine(card, shown, true); }
-        else {
-          const status = renderResult(card, feed.result || {}, yt);
-          logLine(card, `${card.spec.title}: ${status.label}, ${feed.result?.tracks?.length || 0} tracks`);
+
+      if (feed?.job_id) {
+        if (card.jobId !== feed.job_id) {
+          card.jobId = feed.job_id; card.terminal = null; card.progress = feed.progress?.message ?? null;
+          card.liveResult = null; card.renderKey = null;
+          card.result.hidden = true; alert(card.error, '');
         }
-        // The run ledger is separate from the legacy job's result, including failures.
-        refresh();
+        const message = feed.progress?.message;
+        if (message && message !== card.progress) { card.progress = message; logLine(card, message); }
+        if (['done', 'error'].includes(feed.state) && card.terminal !== feed.job_id) {
+          card.terminal = feed.job_id;
+          if (feed.state === 'error') {
+            const shown = loginText(feed.error, card, yt); alert(card.error, shown); logLine(card, shown, true);
+          } else {
+            card.liveResult = feed.result || {};
+            const status = renderResult(s, card, card.liveResult, yt);
+            logLine(card, `${card.spec.title}: ${status.label}, ${card.liveResult?.tracks?.length || 0} tracks`);
+          }
+          refresh();
+        }
+      }
+
+      // Render either the active dry-run/session result or the persisted latest_run.
+      if (!pending) {
+        if (card.liveResult && card.el.dataset.dryRun === 'true') {
+          const tracks = Array.isArray(card.liveResult.tracks) ? card.liveResult.tracks : [];
+          const rk = JSON.stringify(['dry', card.jobId, s.player.state, s.player.current?.trackKey, yt.short, tracks.length]);
+          if (card.renderKey !== rk) {
+            card.renderKey = rk;
+            renderResult(s, card, card.liveResult, yt);
+          }
+        } else if (feed?.latest_run?.tracks?.length) {
+          const lr = feed.latest_run;
+          const rk = JSON.stringify([
+            'persisted', lr.id, lr.ran_at, s.player.state, s.player.current?.trackKey, yt.short,
+            lr.tracks.map((t) => [t.track_key, selectors.effectiveJudgment(s, t.track_key).verdict, t.muted]),
+          ]);
+          if (card.renderKey !== rk) {
+            card.renderKey = rk;
+            renderPersistedRun(s, card, lr, yt);
+          }
+        }
       }
     }
+    renderBridges(s, yt);
   }
   const unsubscribe = store.subscribe(render);
   render(store.getState());
@@ -282,6 +569,6 @@ export function mountFeeds(root, {store, h, text, safeUrl, clock, mounts}) {
   return {destroy() {
     destroyed = true; unsubscribe(); clock.clearInterval(clockTimer); clock.clearInterval(refreshTimer);
     wrap.removeEventListener('click', suppressRepeatedClick, true);
-    schedule.remove(); retryWrap.remove(); wrap.replaceChildren();
+    schedule.remove(); retryWrap.remove(); bridgePanel.remove(); wrap.replaceChildren();
   }};
 }

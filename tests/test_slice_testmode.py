@@ -298,17 +298,16 @@ def test_fixture_legacy_jobs_deny_all_provider_requests(tmp_path, monkeypatch, k
         if not keep_environment:
             for name in ENABLED:
                 monkeypatch.delenv(name)
-        feeds, weekly_label_hops = {}, []
+        feeds, label_hops = {}, []
         for dry_run in (True, False):
+            before = sum(path == "/labels/501/releases" for world in fixture_worlds
+                         for provider, path, _ in world.calls if provider == "discogs")
             for kind in ("daily", "weekly"):
-                before = sum(path == "/labels/501/releases" for world in fixture_worlds
-                             for provider, path, _ in world.calls if provider == "discogs")
                 feeds[kind, dry_run] = finish_job(http, http.post(
                     f"/api/playlists/{kind}/run", json={"dry_run": dry_run}))
-                if kind == "weekly":
-                    after = sum(path == "/labels/501/releases" for world in fixture_worlds
-                                for provider, path, _ in world.calls if provider == "discogs")
-                    weekly_label_hops.append(after > before)
+            after = sum(path == "/labels/501/releases" for world in fixture_worlds
+                        for provider, path, _ in world.calls if provider == "discogs")
+            label_hops.append(after > before)
         exported = finish_job(http, http.post("/api/export", json={"session_id": session_id,
                                                                  "name": "Fixture export"}))
         jobs_before = set(http.app.state.jobs)
@@ -325,7 +324,7 @@ def test_fixture_legacy_jobs_deny_all_provider_requests(tmp_path, monkeypatch, k
 
     assert attempts == []
     assert auth_reads == []
-    assert weekly_label_hops == [True, True]
+    assert label_hops == [True, True]
     playlist_id = "PLsliceFixture"
     playlist_url = f"https://www.youtube.com/playlist?list={playlist_id}"
     for (kind, dry_run), job in feeds.items():

@@ -562,6 +562,7 @@ def chain_dig(
     discogs_token: str | None = None,
     seed_groups: dict[str, str] | None = None,
     discogs_client: httpx.Client | None = None,
+    exclude_track_ids: set[str] | None = None,
 ) -> list[RankedTrack]:
     """Run a multi-hop chain dig.
 
@@ -587,6 +588,7 @@ def chain_dig(
         return []
     seeds = list(dict.fromkeys(seeds))
     original_seed_ids = set(seeds)
+    excluded_ids = original_seed_ids | (exclude_track_ids or set())
 
     def _progress(event: str, **data: Any) -> None:
         if on_progress is not None:
@@ -614,6 +616,7 @@ def chain_dig(
                 limit_per_seed=limit_per_seed,
                 scorer=scorer,
                 normalize=False,
+                exclude_track_ids=excluded_ids,
                 seed_groups=seed_groups,
             )
             # Tag hop 0 results
@@ -679,9 +682,9 @@ def chain_dig(
                         hop=hop_num,
                         limit_per_seed=limit_per_seed,
                         scorer=scorer,
-                        exclude_track_ids=original_seed_ids,
+                        exclude_track_ids=excluded_ids,
                     )
-                    hop_results.extend(rt for rt in branch_results if rt.track.id not in original_seed_ids)
+                    hop_results.extend(rt for rt in branch_results if rt.track.id not in excluded_ids)
                     _progress(
                         "branch_done",
                         hop=hop_num,

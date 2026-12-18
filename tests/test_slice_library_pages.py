@@ -14,7 +14,8 @@ import pytest
 from playwright.sync_api import sync_playwright
 
 from cosine_digger import api, storage
-from cosine_digger.web.slice_library import connections_library, digs_library, keeps_library
+from cosine_digger.web.keeps_map import keeps_map
+from cosine_digger.web.slice_library import digs_library, keeps_library
 from tests.slice_browser import launch, route_youtube_stub, served_app
 
 
@@ -162,7 +163,7 @@ def seed_library(conn, *, hostile=False):
             payload = '<img src=x onerror="window.__pwned=1">'
             _dig(conn, "dig-hostile", f"Hostile {payload}", "2026-01-03T12:00:00+00:00")
             _step(conn, "h1", "dig-hostile", 1, "2026-01-03T12:00:00+00:00")
-            _pick(conn, "h1", 1, f"Evil {payload} Artist", f"Title <script>window.__pwned=2</script>",
+            _pick(conn, "h1", 1, f"Evil {payload} Artist", "Title <script>window.__pwned=2</script>",
                   "2026-01-03T12:00:00+00:00", state="ready", year=2024, styles=[payload])
             _gui(conn, key(f"Evil {payload} Artist", "Title <script>window.__pwned=2</script>"),
                  "keep", "h1", "2026-02-04T12:00:00+00:00")
@@ -345,127 +346,44 @@ def test_digs_and_keeps_count_current_effective_state(db):
         "Quiet Song", "BetaOnly Song", "Legacy Song", "Deep Cut"]
 
 
-def test_connections_count_distinct_digs_stronger_pairs_recurrence_and_labels(db):
+def test_keeps_map_builds_bridges_other_picks_and_recurring_hubs(db):
     tracks = seed_connections(db)
-    connections = connections_library(db)["connections"]
-    clusters = connections["clusters"]
-    assert [set(cluster["track_keys"]) for cluster in clusters] == [
-        {tracks["a"], tracks["b"], tracks["c"]}, {tracks["d"], tracks["e"]}]
-    abc, de = clusters
-
-    # Three keeps together in two distinct digs. A's extra step in D2 is still
-    # the same dig for every cross-dig count.
-    assert abc["dig_count"] == 2
-    assert [dig["dig_id"] for dig in abc["digs"]] == [CONN_D2, CONN_D1]
-    assert [dig["step_id"] for dig in abc["digs"]] == ["c2a", "c1a"]
-    assert raw_shared_digs(db, abc["track_keys"]) == {CONN_D1, CONN_D2}
-    assert db.execute(
-        """SELECT COUNT(DISTINCT s.id),COUNT(DISTINCT s.dig_id) FROM step_picks p
-           JOIN steps s ON s.id=p.step_id WHERE p.track_key=?""",
-        (tracks["a"],)).fetchone() == (4, 3), "A: four steps across three digs, never four digs"
-    # The stronger sub-pair is true: A and B share D1, D2 and D3.
-    assert raw_shared_digs(db, [tracks["a"], tracks["b"]]) == {CONN_D1, CONN_D2, CONN_D3}
-    assert len(abc["stronger_pairs"]) == 1
-    stronger = abc["stronger_pairs"][0]
-    assert set(stronger["track_keys"]) == {tracks["a"], tracks["b"]}
-    assert stronger["dig_count"] == 3
-    assert [dig["dig_id"] for dig in stronger["digs"]] == [CONN_D3, CONN_D2, CONN_D1]
-    assert [dig["step_id"] for dig in stronger["digs"]] == ["c3a", "c2a", "c1a"]
-    # Their Discogs labels differ; style data (Techno for every keep) is not used.
-    assert abc["label_status"] == "none" and abc["shared_labels"] == []
-    assert tracks["f"] not in abc["track_keys"]
-
-    # D and E share two digs and a label; no other pair runs deeper than them.
-    assert de["dig_count"] == 2
-    assert [dig["dig_id"] for dig in de["digs"]] == [CONN_D4, CONN_D3]
-    assert [dig["step_id"] for dig in de["digs"]] == ["c4a", "c3a"]
-    assert raw_shared_digs(db, de["track_keys"]) == {CONN_D3, CONN_D4}
-    assert de["stronger_pairs"] == []
-    assert de["label_status"] == "shared" and de["shared_labels"] == ["Orbit Records"]
-
-    # A newer Discogs record can omit labels (the parser stores that as []).
-    # Connections keeps the latest usable label evidence instead of erasing it.
+    # Add an unheard pick on the shared label (Orbit Records) and a recurring hub with no keeps.
     with db:
-        row = db.execute("SELECT facts FROM step_picks WHERE step_id='c4a' AND track_key=?",
-                         (tracks["d"],)).fetchone()
-        facts = json.loads(row[0])
-        facts["labels"] = []
-        db.execute("UPDATE step_picks SET facts=? WHERE step_id='c4a' AND track_key=?",
-                   (json.dumps(facts), tracks["d"]))
-    fallback = next(cluster for cluster in connections_library(db)["connections"]["clusters"]
-                    if set(cluster["track_keys"]) == {tracks["d"], tracks["e"]})
-    assert fallback["label_status"] == "shared"
-    assert fallback["shared_labels"] == ["Orbit Records"]
+        _pick(db, "c3a", 5, "Unheard Artist", "Orbit Cut", "2026-03-03T09:00:00+00:00",
+              state="ready", year=2005, styles=["Techno"],
+              labels=[{"id": "20", "name": "Orbit Records"}], video="v-orbit-cut")
+        _pick(db, "c1a", 5, "Hub Artist One", "Hub Cut 1", "2026-03-01T09:00:00+00:00",
+              state="ready", year=2001, labels=[{"id": "99", "name": "Dance Mania"}], video="v-dm-1")
+        _pick(db, "c2a", 5, "Hub Artist Two", "Hub Cut 2", "2026-03-02T09:00:00+00:00",
+              state="ready", year=2002, labels=[{"id": "99", "name": "Dance Mania"}], video="v-dm-2")
+        db.executemany(
+            """INSERT INTO step_hubs(step_id,hub_key,kind,name,discogs_id,pick_ranks,radius,angle)
+               VALUES (?,?,?,?,?,?,0.95,0.5)""",
+            [
+                ("c1a", "label:99", "label", "Dance Mania", "99", "[1,5]"),
+                ("c2a", "label:99", "label", "Dance Mania", "99", "[1,5]"),
+            ],
+        )
 
-    # No usable label evidence at all is unknown, never a false "none".
-    with db:
-        for step in ("c3a", "c4a"):
-            for role in ("d", "e"):
-                row = db.execute("SELECT facts FROM step_picks WHERE step_id=? AND track_key=?",
-                                 (step, tracks[role])).fetchone()
-                facts = json.loads(row[0])
-                facts["labels"] = []
-                db.execute("UPDATE step_picks SET facts=? WHERE step_id=? AND track_key=?",
-                           (json.dumps(facts), step, tracks[role]))
-    unknown = next(cluster for cluster in connections_library(db)["connections"]["clusters"]
-                   if set(cluster["track_keys"]) == {tracks["d"], tracks["e"]})
-    assert unknown["label_status"] == "unknown" and unknown["shared_labels"] == []
+    data = keeps_map(db)
+    assert len(data["keeps"]) == 7
+    orbit = next(b for b in data["bridges"] if b["kind"] == "label" and b.get("discogs_id") == "20")
+    orbit_keeps = {e["keep"] for e in data["edges"] if e["bridge"] == orbit["id"]}
+    assert orbit_keeps == {tracks["d"], tracks["e"]}
+    assert orbit["point"]["kind"] == "label" and orbit["point"]["discogs_id"] == "20"
+    assert len(orbit["other_picks"]) == 1
+    pick = orbit["other_picks"][0]
+    assert pick["artist"] == "Unheard Artist" and pick["title"] == "Orbit Cut"
+    assert pick["play"] == {"dig_id": CONN_D3, "step_id": "c3a", "rank": 5}
+    assert pick["point"]["kind"] == "track" and pick["point"]["video_id"] == "v-orbit-cut"
 
-    # Genre tags never create a relationship; one shared dig never does either.
-    assert tracks["f"] not in {key for cluster in clusters for key in cluster["track_keys"]}
-    assert db.execute("SELECT facts FROM step_picks WHERE track_key=? LIMIT 1",
-                      (tracks["f"],)).fetchone()[0].count("Techno") == 1
-
-    # Same-dig recurrence is separate and adds no dig to any cross-dig count.
-    assert raw_recurrence(db, tracks["r"]) == [(CONN_D1, 3)]
-    assert raw_recurrence(db, tracks["a"]) == [(CONN_D2, 2)]
-    recurrences = connections["recurrences"]
-    assert [(item["track_key"], item["dig_id"], item["steps"], item["step_id"], item["dig_name"])
-            for item in recurrences] == [
-        (tracks["r"], CONN_D1, 3, "c1a", "First Light"),
-        (tracks["a"], CONN_D2, 2, "c2a", "Second Wind"),
-    ]
-    assert recurrences[0]["labels"] == ["Solo Label"] and recurrences[0]["labels_known"] is True
-    assert connections["clusters"][0]["keeps"][0]["point"]["point_id"].startswith("track:")
-
-    # A current-state change refreshes the whole read model: without C, A and
-    # B become their own three-dig cluster; without R, the recurrence is gone.
-    with db:
-        db.execute("UPDATE judgments SET verdict='pass' WHERE track_key=?", (tracks["c"],))
-    changed = connections_library(db)["connections"]
-    assert [set(cluster["track_keys"]) for cluster in changed["clusters"]] == [
-        {tracks["a"], tracks["b"]}, {tracks["d"], tracks["e"]}]
-    ab = changed["clusters"][0]
-    assert ab["dig_count"] == 3 and ab["stronger_pairs"] == []
-    assert [dig["dig_id"] for dig in ab["digs"]] == [CONN_D3, CONN_D2, CONN_D1]
-    with db:
-        db.execute("UPDATE judgments SET verdict='pass' WHERE track_key=?", (tracks["r"],))
-    assert [item["track_key"] for item in
-            connections_library(db)["connections"]["recurrences"]] == [tracks["a"]]
-
-
-def test_connections_seed_fixture_unknown_labels_and_repeated_steps(db):
-    tracks = seed_library(db)
-    connections = connections_library(db)["connections"]
-    by_group = {frozenset(cluster["track_keys"]): cluster for cluster in connections["clusters"]}
-    assert set(by_group) == {
-        frozenset((tracks["shared"], tracks["beta_only"])),
-        frozenset((tracks["shared"], tracks["legacy"])),
-    }
-    for cluster in by_group.values():
-        assert cluster["dig_count"] == 2
-        assert cluster["stronger_pairs"] == []
-        assert cluster["label_status"] == "unknown" and cluster["shared_labels"] == []
-    assert [dig["dig_id"] for dig in by_group[frozenset((tracks["shared"], tracks["beta_only"]))]["digs"]] == [
-        GAMMA, BETA]
-    assert [dig["dig_id"] for dig in by_group[frozenset((tracks["shared"], tracks["legacy"]))]["digs"]] == [
-        GAMMA, ALPHA]
-    # Shared Song sits in four steps across three digs, but appears in just two
-    # shared dig records with each of its partners.
-    assert raw_shared_digs(db, [tracks["shared"], tracks["beta_only"]]) == {BETA, GAMMA}
-    assert raw_shared_digs(db, [tracks["shared"], tracks["legacy"]]) == {ALPHA, GAMMA}
-    assert [(item["track_key"], item["dig_id"], item["steps"]) for item in connections["recurrences"]] == [
-        (tracks["shared"], ALPHA, 2), (tracks["shared"], BETA, 2)]
+    # Dance Mania appears as a recurring hub across 2 digs with 0 keeps (bridge with keep_count == 0).
+    hub = next(b for b in data["bridges"] if b.get("discogs_id") == "99")
+    assert hub["name"] == "Dance Mania" and hub["kind"] == "label" and hub["keep_count"] == 0
+    assert hub["point"]["kind"] == "label" and hub["point"]["discogs_id"] == "99"
+    assert len(hub["other_picks"]) == 2
+    assert all(p["play"] is not None and p["point"]["kind"] == "track" for p in hub["other_picks"])
 
 
 def test_keeps_metadata_latest_and_ready_fallback_follow_step_time(db):
@@ -509,25 +427,21 @@ def test_library_endpoints_empty_then_populated(tmp_path, monkeypatch):
         with httpx.Client(base_url=server.url, trust_env=False) as client:
             empty_digs = client.get("/api/library/digs")
             empty_keeps = client.get("/api/library/keeps")
-            empty_connections = client.get("/api/library/connections")
+            empty_map = client.get("/api/library/keeps/map")
             assert (empty_digs.status_code, empty_digs.json()) == (200, {"digs": []})
             assert (empty_keeps.status_code, empty_keeps.json()) == (200, {"keeps": []})
-            assert (empty_connections.status_code, empty_connections.json()) == (
-                200, {"connections": {"clusters": [], "recurrences": []}})
+            assert empty_map.status_code == 200
+            assert empty_map.json()["keeps"] == [] and empty_map.json()["bridges"] == []
 
             with closing(storage.connect(server.cfg.db_path)) as conn:
                 seed_library(conn)
             digs = client.get("/api/library/digs").json()
             keeps = client.get("/api/library/keeps").json()
-            connections = client.get("/api/library/connections").json()["connections"]
+            kmap = client.get("/api/library/keeps/map").json()
             assert [dig["id"] for dig in digs["digs"]] == [QUIET, GAMMA, BETA, ALPHA, EMPTY]
             assert len(keeps["keeps"]) == 5
-            assert len(connections["clusters"]) == 2
-            assert len(connections["recurrences"]) == 2
-            assert {frozenset(cluster["track_keys"]) for cluster in connections["clusters"]} == {
-                frozenset((key("Shared Artist", "Shared Song"), key("BetaOnly Artist", "BetaOnly Song"))),
-                frozenset((key("Shared Artist", "Shared Song"), key("Legacy Artist", "Legacy Song"))),
-            }
+            assert len(kmap["keeps"]) == 5
+            assert len([p for p in kmap["pairs"] if p["strength"] == "strong"]) == 2
             gamma = next(dig for dig in digs["digs"] if dig["id"] == GAMMA)
             assert (gamma["kept_here_count"], gamma["keeps_seen_count"]) == (0, 3)
 
@@ -948,189 +862,66 @@ def test_healthy_server_check_preserves_library_nodes_and_focus(tmp_path, monkey
         assert errors == [] and external == []
 
 
-def test_connections_panel_selects_keeps_and_digs_with_seed_chips(tmp_path, monkeypatch):
+def test_keeps_list_map_toggle_recurring_hub_dig_and_other_picks(tmp_path, monkeypatch):
     with served_app(tmp_path, monkeypatch) as server, library_page(server, "#keeps") as (
             page, errors, external):
-        panel = page.locator("#keeps-connections")
-        page.locator("#keeps-region .library-empty").wait_for()
-        page.locator("#keeps-connections-toggle").click()
-        panel.locator(".connections-empty h4").wait_for()
-        assert panel.locator(".connections-empty h4").text_content() == "No recurring pairs yet."
-        assert panel.locator(".connection-cluster").count() == 0
-        assert page.locator("#keeps-connections-toggle").get_attribute("aria-expanded") == "true"
-
         with closing(storage.connect(server.cfg.db_path)) as conn:
             seed_connections(conn, hostile=True)
+            with conn:
+                _pick(conn, "c3a", 5, "Unheard Artist", "Orbit Cut", "2026-03-03T09:00:00+00:00",
+                      state="ready", year=2005, styles=["Techno"],
+                      labels=[{"id": "20", "name": "Orbit Records"}], video="v-orbit-cut")
+                _pick(conn, "c1a", 5, "Hub Artist One", "Hub Cut 1", "2026-03-01T09:00:00+00:00",
+                      state="ready", year=2001, labels=[{"id": "99", "name": "Dance Mania"}], video="v-dm-1")
+                _pick(conn, "c2a", 5, "Hub Artist Two", "Hub Cut 2", "2026-03-02T09:00:00+00:00",
+                      state="ready", year=2002, labels=[{"id": "99", "name": "Dance Mania"}], video="v-dm-2")
+                conn.executemany(
+                    """INSERT INTO step_hubs(step_id,hub_key,kind,name,discogs_id,pick_ranks,radius,angle)
+                       VALUES (?,?,?,?,?,?,0.95,0.5)""",
+                    [
+                        ("c1a", "label:99", "label", "Dance Mania", "99", "[1,5]"),
+                        ("c2a", "label:99", "label", "Dance Mania", "99", "[1,5]"),
+                    ],
+                )
         page.reload()
         page.wait_for_selector('#device[data-shell-state="ready"]')
         page.locator("#keeps-region .keeps-grid").wait_for()
-        assert panel.is_hidden()
-        assert page.locator("#keeps-connections-toggle").get_attribute("aria-expanded") == "false"
-        assert page.locator("#keeps-body").evaluate(
-            "el => el.childNodes.length === 1 && el.firstElementChild.id === 'keeps-grid'") is True
-        assert panel.locator(".connection-cluster").count() == 0, "the default Keeps shelf stays clean"
+        # Old Connections drawer is gone; List | Map toggle is present.
+        assert page.locator("#keeps-connections-toggle").count() == 0
+        assert page.locator("#keeps-view-list").get_attribute("aria-pressed") == "true"
+        assert page.locator("#keeps-view-map").get_attribute("aria-pressed") == "false"
 
-        page.locator("#keeps-connections-toggle").click()
-        panel.locator(".connection-cluster").first.wait_for()
-        clusters = panel.locator(".connection-cluster")
-        assert clusters.count() == 2
-        first, second = clusters.nth(0), clusters.nth(1)
-        assert first.locator(".connection-cluster__meta").text_content().lower() == (
-            "3 keeps · together in 2 digs")
-        assert first.locator(".connection-pick").count() == 3
-        assert first.locator(".connection-pick__artist").all_text_contents() == [
-            "Binary Digit", "GGGG " + CONN_PAYLOAD, "Wild Geese"]
-        assert first.locator(".connection-pick__title").all_text_contents() == [
-            "Sneaking Out Of The Club", "4Get", "What Am I?"]
-        assert first.locator(".connection-cluster__labels--none").text_content() == "No shared labels"
-        assert first.locator(".connection-cluster__shared .connection-dig").all_text_contents() == [
-            "Second Wind " + CONN_PAYLOAD, "First Light"]
-        hrefs = first.locator(".connection-cluster__shared .connection-dig").evaluate_all(
-            "els => els.map(a => a.getAttribute('href'))")
-        assert hrefs[0].endswith("#/dig/conn-d2/step/c2a?view=list")
-        assert hrefs[1].endswith("#/dig/conn-d1/step/c1a?view=list")
-        fine = first.locator(".connection-cluster__fine")
-        assert fine.count() == 1
-        fine_text = " ".join(fine.inner_text().split())
-        assert "Binary Digit" in fine_text and "Wild Geese" in fine_text
-        assert "share 3 digs" in fine_text and "the 2 above" in fine_text and "Third Rail" in fine_text
-        assert fine.locator("a.connection-dig").get_attribute("href").endswith(
-            "#/dig/conn-d3/step/c3a?view=list")
-        assert second.locator(".connection-cluster__meta").text_content().lower() == (
-            "2 keeps · together in 2 digs")
-        assert second.locator(".connection-cluster__labels--shared").text_content() == (
-            "Shared label: Orbit Records")
-        assert second.locator(".connection-cluster__fine").count() == 0
-        assert "Third Rail" in second.locator(".connection-cluster__shared").text_content()
-
-        assert CONN_PAYLOAD in panel.text_content()
+        # Switch to Map view.
+        page.locator("#keeps-view-map").click()
+        page.wait_for_function("location.hash.includes('view=map')")
+        page.locator("#keeps-map-mount .kmap-pane").wait_for()
+        assert page.locator("#keeps-view-map").get_attribute("aria-pressed") == "true"
         assert page.evaluate("window.__pwned") is None
-        assert panel.locator("img").count() == 0
-        recs = panel.locator(".connection-recurrence")
-        assert recs.count() == 2
-        assert recs.nth(0).locator("strong").first.text_content() == (
-            f"dj Silver — 9 o'clock {CONN_PAYLOAD}")
-        assert "3 steps" in recs.nth(0).text_content() and "First Light" in recs.nth(0).text_content()
-        assert "2 steps" in recs.nth(1).text_content() and "Second Wind" in recs.nth(1).text_content()
-        assert "not a second dig" in panel.locator(".connections-recurrences__note").text_content()
 
-        checks = first.locator(".connection-pick__check")
-        button = first.locator(".connection-cluster__dig")
-        assert "btn--go" in (button.get_attribute("class") or "")
-        assert button.is_disabled() and button.text_content() == "Dig from these 0 keeps →"
-        checks.nth(0).check()
-        assert button.is_disabled() and button.text_content() == "Dig from these 1 keeps →"
-        checks.nth(1).check()
-        assert button.is_enabled() and button.text_content() == "Dig from these 2 keeps →"
-        checks.nth(2).check()
-        assert button.is_enabled() and button.text_content() == "Dig from these 3 keeps →"
-        assert first.locator(".connection-cluster__selected b").text_content() == "3"
-        button.click()
+        # Click the recurring hub ("Dance Mania") in the inspector overview.
+        inspector = page.locator("#keeps-map-mount .kmap-inspector")
+        hub_item = inspector.locator(".kmap-item", has_text="Dance Mania")
+        hub_item.wait_for()
+        hub_item.click()
+        inspector.locator("h4", has_text="Dance Mania").wait_for()
+        dig_btn = inspector.locator("button[data-action='dig-bridge']")
+        assert dig_btn.is_visible() and "Dig this label" in dig_btn.text_content()
+        # Inline Play and Dig buttons exist on Other picks.
+        assert inspector.locator("button[data-action='play-other-pick']").count() == 2
+        assert inspector.locator("button[data-action='dig-other-pick']").count() == 2
+
+        # Clicking inline Dig -> on an Other pick opens the seed box with that track chip.
+        inspector.locator("button[data-action='dig-other-pick']").first.click()
         page.wait_for_function("location.hash.endsWith('#/dig/new')")
         page.locator("#new-dig-region .seedbox-chip").first.wait_for()
-        assert page.locator("#new-dig-region .seedbox-chip").count() == 3
-        assert page.locator("#new-dig-region .seedbox-chip-name").all_text_contents() == [
-            "Binary Digit - Sneaking Out Of The Club",
-            f"GGGG {CONN_PAYLOAD} - 4Get",
-            "Wild Geese - What Am I?",
-        ]
-        assert errors == [] and external == []
 
-
-def test_connections_panel_live_refreshes_after_judgment_and_undo(tmp_path, monkeypatch):
-    shared = key("Shared Artist", "Shared Song")
-    with served_app(tmp_path, monkeypatch) as server, library_page(server, "#keeps") as (
-            page, errors, external):
-        with closing(storage.connect(server.cfg.db_path)) as conn:
-            seed_library(conn, hostile=True)
-        page.reload()
-        page.wait_for_selector('#device[data-shell-state="ready"]')
-        page.locator("#keeps-region .keeps-grid").wait_for()
-        page.locator("#keeps-connections-toggle").click()
-        panel = page.locator("#keeps-connections")
-        panel.locator(".connection-cluster").first.wait_for()
-        assert panel.locator(".connection-cluster").count() == 2
-        # Unlabelled facts are not a claim of "no shared labels".
-        assert panel.locator(".connection-cluster__labels--unknown").count() == 2
-        assert "No shared labels" not in panel.inner_text()
-        assert "still loading" not in panel.inner_text()
-        assert page.evaluate("window.__pwned") is None
-        assert panel.locator("img").count() == 0
-
-        page.evaluate("""async ({trackKey, stepId}) => {
-          const shell = await (await import('/static/slice.js')).boot();
-          window.__connStore = shell.store;
-          const snapshot = await shell.api.request('GET', `/api/steps/${stepId}`);
-          shell.store.actions.mergeSnapshot(snapshot);
-          await shell.store.actions.judge({trackKey, stepId, verdict: 'pass', mode: 'key'});
-        }""", {"trackKey": shared, "stepId": "b1"})
-        panel.locator(".connections-empty h4").wait_for()
-        assert panel.locator(".connections-empty h4").text_content() == "No recurring pairs yet."
-        assert panel.locator(".connection-cluster").count() == 0
-
-        page.locator("#page-toasts .toast-undo").click()
-        page.wait_for_function(
-            "document.querySelectorAll('#keeps-connections .connection-cluster').length === 2")
-        assert panel.locator(".connection-cluster__labels--unknown").count() == 2
-
-        # A failed Connections refresh must not leave the old cluster actions
-        # selectable: clear them, show the error, and let Try again reload.
-        def unavailable(route):
-            route.fulfill(status=503, content_type="application/json",
-                          body=json.dumps({"detail": "connections unavailable"}))
-
-        page.route("**/api/library/connections", unavailable)
-        page.evaluate("""async ({trackKey, stepId}) => {
-          await window.__connStore.actions.judge({trackKey, stepId, verdict: 'pass', mode: 'key'});
-        }""", {"trackKey": shared, "stepId": "b1"})
-        panel.locator(".library-note--error").wait_for()
-        assert panel.locator(".library-note--error").text_content().find("Could not load connections.") >= 0
-        assert panel.locator(".connection-cluster").count() == 0
-        assert panel.locator(".connection-cluster__dig").count() == 0
-        page.unroute("**/api/library/connections")
-        panel.locator(".library-note--error button", has_text="Try again").click()
-        panel.locator(".connections-empty h4").wait_for()
-        assert panel.locator(".connections-empty h4").text_content() == "No recurring pairs yet."
-        assert panel.locator(".connection-cluster").count() == 0
-        assert errors == [] and external == []
-
-
-def test_connections_panel_shelf_failure_clears_old_cluster(tmp_path, monkeypatch):
-    shared = key("Shared Artist", "Shared Song")
-    with served_app(tmp_path, monkeypatch) as server, library_page(server, "#keeps") as (
-            page, errors, external):
-        with closing(storage.connect(server.cfg.db_path)) as conn:
-            seed_library(conn)
-        page.reload()
-        page.wait_for_selector('#device[data-shell-state="ready"]')
-        page.locator("#keeps-region .keeps-grid").wait_for()
-        page.locator("#keeps-connections-toggle").click()
-        panel = page.locator("#keeps-connections")
-        panel.locator(".connection-cluster").first.wait_for()
-        assert panel.locator(".connection-cluster").count() == 2
-        page.evaluate("""async ({trackKey, stepId}) => {
-          const shell = await (await import('/static/slice.js')).boot();
-          window.__connStore = shell.store;
-          const snapshot = await shell.api.request('GET', `/api/steps/${stepId}`);
-          shell.store.actions.mergeSnapshot(snapshot);
-        }""", {"trackKey": shared, "stepId": "b1"})
-
-        def unavailable(route):
-            route.fulfill(status=503, content_type="application/json",
-                          body=json.dumps({"detail": "keeps unavailable"}))
-
-        page.route("**/api/library/keeps", unavailable)
-        page.evaluate("""async ({trackKey, stepId}) => {
-          await window.__connStore.actions.judge({trackKey, stepId, verdict: 'pass', mode: 'key'});
-        }""", {"trackKey": shared, "stepId": "b1"})
-        panel.locator(".library-note--error").wait_for()
-        assert "Could not load connections." in panel.locator(".library-note--error").text_content()
-        assert panel.locator(".connection-cluster").count() == 0
-        assert panel.locator(".connection-cluster__dig").count() == 0
-
-        page.unroute("**/api/library/keeps")
-        panel.locator(".library-note--error button", has_text="Try again").click()
-        panel.locator(".connections-empty h4").wait_for()
-        assert panel.locator(".connections-empty h4").text_content() == "No recurring pairs yet."
-        assert page.locator("#keeps-grid .keep-card").filter(has_text="Shared Song").count() == 0
+        # Navigate back to Keeps Map and click 1-click "Dig this label ->" (with Discogs token configured).
+        page.goto(server.url + "/#keeps?view=map")
+        page.locator("#keeps-map-mount .kmap-pane").wait_for()
+        inspector = page.locator("#keeps-map-mount .kmap-inspector")
+        dig_btn = inspector.locator("button[data-action='dig-bridge']")
+        if dig_btn.count() == 0:
+            inspector.locator(".kmap-item", has_text="Dance Mania").click()
+        dig_btn.click()
+        page.wait_for_function("location.hash.includes('#/dig/') && location.hash.includes('/step/')")
         assert errors == [] and external == []

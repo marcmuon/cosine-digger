@@ -209,6 +209,8 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
       const elsewhere = s.ui.route.page !== 'dig' || s.ui.route.digId !== p.current.digId;
       from.textContent = text(elsewhere ? 'S-LCD-FROM-DIG' : 'S-LCD-FROM',
         {n: step.number, sentence: step.header, digName: s.digs.byId[p.current.digId]?.name || ''});
+    } else if (p.current?.adhoc && p.state !== 'offline') {
+      from.textContent = p.current.sourceLabel || '';
     } else from.textContent = p.state === 'idle' && !pick && s.ui.route.page === 'dig' && selectors.viewedDig(s) ?
       // Space needs a selected track (P16): until one is, point at what works without it.
       text(selectors.judgingTarget(s) ? 'S-LCD-IDLE-HINT' : 'S-LCD-IDLE-HINT-NOSEL') : '';
@@ -231,9 +233,9 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
       refusalGeneration = -1;
       if (p.state === 'offline') id = 'S-LCD-OFFLINE';
       else if (p.phase === 'gesture') id = 'S-LCD-GESTURE';
-      else if (p.phase === 'waiting' && !selectors.isPicksComplete(s, p.queue.stepId)) {
+      else if (p.phase === 'waiting' && !p.queue?.adhoc && !selectors.isPicksComplete(s, p.queue.stepId)) {
         id = 'S-LCD-WAITING'; params.n = s.steps.byId[p.queue.stepId]?.number;
-      } else if (p.phase === 'ended' || p.phase === 'waiting') {
+      } else if ((p.phase === 'ended' || p.phase === 'waiting') && !p.queue?.adhoc) {
         id = 'S-LCD-END'; params.n = s.steps.byId[p.queue.stepId]?.number;
       } else if (p.state === 'paused' && !p.gesture) id = 'S-LCD-RESTORED';
       else if (p.nextQueue) { id = 'S-LCD-UPNEXT'; params.n = s.steps.byId[p.nextQueue.stepId]?.number; }

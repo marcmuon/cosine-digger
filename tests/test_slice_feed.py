@@ -308,7 +308,12 @@ def test_legacy_precedence_gui_override_suppression_and_undo(db, monkeypatch, la
     feed = build_feed_profile(db, now=NOW)
     assert feed.stats["saves"] == (verdict == "keep") and feed.stats["passes"] == (verdict == "pass")
     if verdict == "keep":
-        assert {entity.key: entity.weight for entity in feed.entities} == {"taste": 2.0, "fact one": 0.5, "fact two": 0.5}
+        factor = 0.5 ** (45 / 120)
+        assert {entity.key: pytest.approx(entity.weight) for entity in feed.entities} == {
+            "taste": 4.0 * factor,
+            "fact one": 2.0 * factor / 2,
+            "fact two": 2.0 * factor / 2,
+        }
         assert len(feed.anchors) == 1 and feed.anchors[0].track_id == item.id
     else:
         assert not feed.entities and not feed.anchors
@@ -381,12 +386,22 @@ def test_decay_split_labels_and_negative_artists_use_judged_source_facts(db, mon
     judge(db, sid, items[3], "pass")
     profile = build_feed_profile(db, now=NOW)
     entities = {entity.key: entity for entity in profile.entities}
-    assert entities["taste"].weight == 4.0 and entities["taste"].sources == {"pass": -2.0, "save": 6.0}
-    assert entities["first label"].weight == entities["second label"].weight == 1.0
+    old_factor = 0.5 ** (45 / 120)
+    assert entities["taste"].weight == pytest.approx(4.0 + 4.0 * old_factor - 2.5)
+    assert entities["taste"].sources["pass"] == pytest.approx(-2.5)
+    assert entities["taste"].sources["save"] == pytest.approx(4.0 + 4.0 * old_factor)
+    expected_label = (2.0 + 2.0 * old_factor - 1.25) / 2
+    assert entities["first label"].weight == pytest.approx(expected_label)
+    assert entities["second label"].weight == pytest.approx(expected_label)
     assert set(entities) == {"taste", "first label", "second label"}
-    assert {(anchor.title, anchor.weight) for anchor in profile.anchors} == {("Old", 2.0), ("New", 4.0)}
-    later = build_feed_profile(db, now=NOW + timedelta(days=45))
-    assert {entity.key: entity.weight for entity in later.entities} == {key: entity.weight / 2 for key, entity in entities.items()}
+    by_title = {anchor.title: anchor.weight for anchor in profile.anchors}
+    assert by_title["Old"] == pytest.approx(4.0 * old_factor)
+    assert by_title["New"] == pytest.approx(4.0)
+    # 120 days later, a Keep decays by half (while staying above the 0.35 floor at 1.4).
+    very_old = build_feed_profile(db, now=NOW + timedelta(days=1000))
+    very_old_anchors = {anchor.title: anchor.weight for anchor in very_old.anchors}
+    assert very_old_anchors["Old"] == pytest.approx(4.0 * 0.35)
+    assert very_old_anchors["New"] == pytest.approx(4.0 * 0.35)
 
 
 def test_scoped_exclusions_preserve_ledgers_and_do_not_change_cli_defaults(db):

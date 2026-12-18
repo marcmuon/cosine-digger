@@ -30,6 +30,8 @@ ENV_VARS = {
     "weekly_time": "COSINE_DIGGER_WEEKLY_TIME",
     "daily_size": "COSINE_DIGGER_DAILY_SIZE",
     "weekly_size": "COSINE_DIGGER_WEEKLY_SIZE",
+    "ytmusic_sync_feedback": "COSINE_DIGGER_YTMUSIC_SYNC_FEEDBACK",
+    "served_cooldown_days": "COSINE_DIGGER_SERVED_COOLDOWN_DAYS",
     "host": "COSINE_DIGGER_HOST",
     "port": "COSINE_DIGGER_PORT",
 }
@@ -84,6 +86,8 @@ class AppConfig:
     weekly_time: str = "06:00"
     daily_size: int = 20
     weekly_size: int = 50
+    ytmusic_sync_feedback: bool = True
+    served_cooldown_days: int | None = None
     host: str = "127.0.0.1"
     port: int = 8765
     sources: Mapping[str, Source] = field(default_factory=lambda: MappingProxyType({}))
@@ -176,6 +180,8 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         "weekly_time": "06:00",
         "daily_size": 20,
         "weekly_size": 50,
+        "ytmusic_sync_feedback": True,
+        "served_cooldown_days": None,
         "host": "127.0.0.1",
         "port": 8765,
     }
@@ -207,6 +213,30 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
             values[key] = int(values[key])
         except (ValueError, TypeError):
             raise ValueError(f"{key} must be an integer") from None
+    raw_sync = values["ytmusic_sync_feedback"]
+    if isinstance(raw_sync, bool):
+        values["ytmusic_sync_feedback"] = raw_sync
+    elif isinstance(raw_sync, str) and raw_sync.strip().lower() in ("1", "true", "yes", "on"):
+        values["ytmusic_sync_feedback"] = True
+    elif isinstance(raw_sync, str) and raw_sync.strip().lower() in ("0", "false", "no", "off", ""):
+        values["ytmusic_sync_feedback"] = False
+    else:
+        raise ValueError(f"ytmusic_sync_feedback must be a boolean, not {raw_sync!r}")
+    raw_cooldown = values["served_cooldown_days"]
+    if raw_cooldown is None or (
+        isinstance(raw_cooldown, str) and raw_cooldown.strip().lower() in ("", "none", "off", "0")
+    ):
+        values["served_cooldown_days"] = None
+    else:
+        if isinstance(raw_cooldown, bool):
+            raise ValueError(f"served_cooldown_days must be a positive integer or None, not {raw_cooldown!r}")
+        try:
+            days = int(raw_cooldown)
+        except (ValueError, TypeError):
+            raise ValueError(f"served_cooldown_days must be a positive integer or None, not {raw_cooldown!r}") from None
+        if days < 0:
+            raise ValueError(f"served_cooldown_days must be >= 0, not {days}")
+        values["served_cooldown_days"] = days or None
     # The Setup page checks these on save; .env, exported variables and a hand-edited
     # settings.json arrive here unchecked, and a bad one failed every scheduler tick.
     for key in ("daily_time", "weekly_time"):
