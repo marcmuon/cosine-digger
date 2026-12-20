@@ -78,3 +78,99 @@ def test_artist_fallback_uses_the_same_unicode_normalization():
                     export_playlist=False, record=False)
     assert [t["id"] for t in out["seeds"][0]["tracks"]] == ["right"]
     assert client.dug == ["right"]
+
+
+def test_cli_resolve_seed_label_fallback_and_placeholders(monkeypatch):
+    import httpx
+
+    from cosine_digger import discogs, seeds
+
+    monkeypatch.setattr(discogs, "pace", lambda *args: None)
+
+    class SearchMapCosine:
+        def __init__(self, search_map):
+            self.search_map = search_map
+
+        def search(self, query, limit=20):
+            return list(self.search_map.get(query, []))[:limit]
+
+        def lookup(self, url):
+            return []
+
+    def make_discogs_client(responses):
+        def handler(request):
+            payload = responses.get(request.url.path)
+            if payload is None:
+                return httpx.Response(404, json={})
+            return httpx.Response(200, json=payload)
+
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    cosine = SearchMapCosine({
+        "Label Artist 1 Release 1": [track("l1", "Label Artist 1", "Cut One")],
+        "Label Artist 2 Release 2": [track("l2", "Label Artist 2", "Cut Two")],
+    })
+    dg = make_discogs_client({
+        "/releases/101": {
+            "id": 101, "title": "Lost Track",
+            "artists": [{"name": "Ghost Artist"}],
+            "labels": [{"id": 77, "name": "Ilian Tape"}],
+        },
+        "/labels/77/releases": {"releases": [
+            {"id": 1, "artist": "Label Artist 1", "title": "Release 1", "year": 2026},
+            {"id": 2, "artist": "Label Artist 2", "title": "Release 2", "year": 2025},
+        ], "pagination": {"pages": 1}},
+    })
+    try:
+        notes = []
+        resolved = seeds.resolve_seed(
+            "Ghost Artist - Lost Track", cosine, notify=notes.append,
+            find_release=lambda a, b: "https://www.discogs.com/release/101",
+            discogs_client=dg,
+        )
+        assert [t.id for t in resolved] == ["l1", "l2"]
+        assert any(
+            note.startswith("[dim]") and "Ilian Tape" in note and "Cut One, Cut Two" in note
+            for note in notes
+        )
+
+        # Without discogs_client, exact cosine-only behavior is preserved (no label fallback).
+        notes_no_dg = []
+        assert seeds.resolve_seed(
+            "Ghost Artist - Lost Track", cosine, notify=notes_no_dg.append,
+            discogs_client=None,
+        ) == []
+        assert notes_no_dg == []
+    finally:
+        dg.close()
+
+    # Placeholder label ("Self-Released") is skipped cleanly.
+    dg_self = make_discogs_client({
+        "/releases/102": {
+            "id": 102, "title": "DIY Track",
+            "artists": [{"name": "Ghost Artist"}],
+            "labels": [{"id": 88, "name": "Self-Released"}],
+        },
+    })
+    try:
+        notes_self = []
+        assert seeds.resolve_seed(
+            "Ghost Artist - DIY Track", cosine, notify=notes_self.append,
+            find_release=lambda a, b: "https://www.discogs.com/release/102",
+            discogs_client=dg_self,
+        ) == []
+        assert not any("Self-Released" in note for note in notes_self)
+    finally:
+        dg_self.close()
+
+
+def test_cli_resolve_seed_matches_collab_alias_without_loosening_bare_artist():
+    from cosine_digger import seeds
+
+    client = Cosine([track("5461081", "Ulla Straus & Ultrafog", "Dumb Rain")])
+    got = seeds.resolve_seed("Ulla & Ultrafog - dumb rain", client)
+    assert [t.id for t in got] == ["5461081"]
+
+    # Bare artist still stays strict ("Ulla" must not match "Ulla Straus").
+    bare_client = Cosine([track("u1", "Ulla Straus", "Dumb Rain")])
+    assert seeds.resolve_seed("Ulla", bare_client) == []

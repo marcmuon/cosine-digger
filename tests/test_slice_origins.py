@@ -1238,3 +1238,481 @@ def test_legacy_artist_and_album_failures_keep_their_default_empty_output(harnes
     assert notes == ["[yellow]cosine.club didn't answer (503); try again in a minute[/]"]
     p.failures["/database/search"] = 503
     assert seeds.discogs_find_release("Artist", "Album", client=harness.discogs) is None
+
+
+# ---------------------------------------------------------------------------
+# Approach B: Zero-ML Label & Credit Fallbacks
+# ---------------------------------------------------------------------------
+
+
+def _db_library_meta(db_path):
+    import sqlite3
+
+    def lookup(library_id: int) -> dict | None:
+        with closing(storage.connect(db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """SELECT t.artist, t.album, t.title, t.label,
+                          d.discogs_release_id, d.discogs_label, d.discogs_label_id, d.discogs_url
+                   FROM tracks t
+                   LEFT JOIN discogs_cache d
+                     ON d.artist = t.artist AND d.album = t.album
+                   WHERE t.id = ?""",
+                (library_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    return lookup
+
+
+def test_library_track_and_artist_miss_falls_back_to_tracks_label(harness):
+    p = harness.providers
+    label_catalog(harness, catalog_entries(5), indexed=range(1, 6))
+    p.discogs["/database/search"] = {"results": [
+        {"id": 999, "title": "Walkback Label Records"},
+        {"id": 42, "title": "Walkback Label"},
+    ]}
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("file.flac", "Obscure Artist", "Obscure EP", "Unindexed Cut", "Walkback Label"),
+        )
+        before = tuple(conn.execute("SELECT * FROM tracks").fetchone())
+    origin = Point(
+        point_id="library:1", kind="track", name="Obscure Artist - Unindexed Cut",
+        artist="Obscure Artist", title="Unindexed Cut",
+        track_key=api._key("Obscure Artist", "Unindexed Cut"),
+        library_id=1, indexed=False,
+    )
+    result = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        library_meta=_db_library_meta(harness.db_path),
+    )
+    assert result.origins[0].resolution == "substituted"
+    assert [item.id for item in result.resolved_tracks] == ["source-1", "source-2", "source-3"]
+    assert [note["code"] for note in result.notes] == ["S-N-SWAP-LABEL"]
+    note = result.notes[0]
+    assert note["params"]["Label"] == "Walkback Label"
+    assert note["params"]["Artist"] == "Obscure Artist"
+    assert note["params"]["n"] == 3
+    assert note["params"]["library"] is True
+    assert note["message"] == (
+        "Your file 'Obscure Artist - Unindexed Cut' and Obscure Artist aren't on cosine.club. "
+        "Using 3 indexed tracks from its label, Walkback Label: Recording 1, Recording 2, Recording 3."
+    )
+    with closing(storage.connect(harness.db_path)) as conn:
+        assert tuple(conn.execute("SELECT * FROM tracks").fetchone()) == before
+
+
+def test_cached_discogs_label_id_skips_label_search_and_text_seed_omits_your_file_prefix(harness):
+    p = harness.providers
+    label_catalog(harness, catalog_entries(2), indexed=[1])
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("file.flac", "Obscure Artist", "Obscure EP", "Unindexed Cut", None),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Obscure Artist", "Obscure EP", "500", "Walkback Label", "42"),
+        )
+    origin = Point(
+        point_id="library:1", kind="track", name="Obscure Artist - Unindexed Cut",
+        artist="Obscure Artist", title="Unindexed Cut", library_id=1, indexed=False,
+    )
+    result = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        library_meta=_db_library_meta(harness.db_path),
+    )
+    assert [item.id for item in result.resolved_tracks] == ["source-1"]
+    assert not any(path == "/database/search" for provider, path, _ in p.calls if provider == "discogs")
+    assert result.notes[0]["code"] == "S-N-SWAP-LABEL"
+    assert result.notes[0]["message"] == (
+        "Your file 'Obscure Artist - Unindexed Cut' and Obscure Artist aren't on cosine.club. "
+        "Using 1 indexed track from its label, Walkback Label: Recording 1."
+    )
+
+    # Non-library text seed discovers label via Discogs release lookup and omits "Your file ".
+    p.calls.clear()
+    p.discogs["/database/search"] = {"results": [
+        {"title": "Text Artist - Rare Single", "uri": "/release/777"},
+    ]}
+    p.discogs["/releases/777"] = {
+        "id": 777, "title": "Rare Single", "artists": [{"id": 70, "name": "Text Artist"}],
+        "labels": [{"id": 42, "name": "Walkback Label"}],
+        "tracklist": [{"position": "A1", "title": "Rare Single"}],
+    }
+    text_origin = Point(
+        point_id="track:text", kind="track", name="Text Artist - Rare Single",
+        artist="Text Artist", title="Rare Single",
+    )
+    text_res = seeds.resolve_move_origins(
+        [text_origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+    )
+    assert [item.id for item in text_res.resolved_tracks] == ["source-1"]
+    note = text_res.notes[0]
+    assert note["code"] == "S-N-SWAP-LABEL"
+    assert note["params"]["library"] is False
+    assert note["message"] == (
+        "'Text Artist - Rare Single' and Text Artist aren't on cosine.club. "
+        "Using 1 indexed track from its label, Walkback Label: Recording 1."
+    )
+
+
+@pytest.mark.parametrize("placeholder", [
+    "Self-Released", "Not On Label", "Not On Label (Artist Self-released)", "[no label]",
+])
+def test_placeholder_label_is_skipped_cleanly(harness, placeholder):
+    p = harness.providers
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("file.flac", "DIY Artist", "DIY EP", "Home Recording", placeholder),
+        )
+    origin = Point(
+        point_id="library:1", kind="track", name="DIY Artist - Home Recording",
+        artist="DIY Artist", title="Home Recording", library_id=1, indexed=False,
+    )
+    result = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        library_meta=_db_library_meta(harness.db_path),
+    )
+    assert result.resolved_tracks == []
+    assert result.origins[0].resolution == "missing"
+    assert [note["code"] for note in result.notes] == ["S-N-NONE"]
+    assert not any(
+        params.get("type") == "label"
+        for provider, path, params in p.calls
+        if provider == "discogs" and path == "/database/search"
+    )
+
+
+def test_label_miss_falls_through_to_prioritized_discogs_credit_and_emits_swap_credit(harness):
+    p = harness.providers
+    # Label has 0 indexed tracks; release has main artist, remixer, producer, and mastering engineer.
+    p.discogs["/labels/42/releases"] = {"releases": []}
+    p.discogs["/releases/500"] = {
+        "id": 500,
+        "title": "Deep EP",
+        "artists": [{"id": 100, "name": "Obscure Artist"}],
+        "labels": [{"id": 42, "name": "Empty Label"}],
+        "extraartists": [
+            {"id": 100, "name": "Obscure Artist", "role": "Producer"},  # main artist -> excluded
+            {"id": 201, "name": "Remixer Person", "role": "Remix"},
+            {"id": 202, "name": "Mastering Person", "role": "Mastered By"},
+            {"id": 203, "name": "Producer Person", "role": "Producer"},
+        ],
+        "tracklist": [{"position": "A1", "title": "Unindexed Cut"}],
+    }
+    # Mastering engineer (priority 0) has 0 indexed credits -> falls through to Producer (priority 3), not Remixer (4)!
+    p.discogs["/artists/202/releases"] = {"releases": []}
+    p.discogs["/artists/203/releases"] = {"releases": [
+        {"id": 801, "artist": "Other Artist 1", "title": "Prod Album 1", "year": 2026, "role": "Producer", "type": "release"},
+        {"id": 802, "artist": "Other Artist 2", "title": "Prod Album 2", "year": 2025, "role": "Producer", "type": "release"},
+        {"id": 803, "artist": "Other Artist 3", "title": "Prod Album 3", "year": 2024, "role": "Producer", "type": "release"},
+    ]}
+    for rid in (801, 802, 803):
+        t = track(f"cred-{rid}", f"Other Artist {rid - 800}", f"Cred Track {rid}")
+        p.discogs[f"/releases/{rid}"] = {
+            "id": rid,
+            "artists": [{"id": rid, "name": t.artist}],
+            "extraartists": [{"id": 203, "name": "Producer Person", "role": "Producer"}],
+            "tracklist": [{"position": "A1", "title": t.track}],
+        }
+        p.searches[f"{t.artist} Prod Album {rid - 800}"] = [t]
+
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("file.flac", "Obscure Artist", "Deep EP", "Unindexed Cut", "Empty Label"),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Obscure Artist", "Deep EP", "500", "Empty Label", "42"),
+        )
+    origin = Point(
+        point_id="library:1", kind="track", name="Obscure Artist - Unindexed Cut",
+        artist="Obscure Artist", title="Unindexed Cut", library_id=1, indexed=False,
+    )
+    result = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        library_meta=_db_library_meta(harness.db_path),
+    )
+    assert result.origins[0].resolution == "substituted"
+    # Capped to 2 indexed tracks for credit fallback.
+    assert [item.id for item in result.resolved_tracks] == ["cred-801", "cred-802"]
+    assert [note["code"] for note in result.notes] == ["S-N-SWAP-CREDIT"]
+    note = result.notes[0]
+    assert note["params"]["Person"] == "Producer Person"
+    assert note["params"]["role"] == "Producer"
+    assert note["message"] == (
+        "Your file 'Obscure Artist - Unindexed Cut' isn't on cosine.club. "
+        "Using 2 indexed tracks credited to Producer Person (Producer) from the same release: "
+        "Cred Track 801, Cred Track 802."
+    )
+    # Remixer (id 201) was never queried because candidate 2 (Producer 203) succeeded (and max 2 candidates).
+    assert not any(path == "/artists/201/releases" for _, path, _ in p.calls)
+    assert not any(path == "/artists/100/releases" for _, path, _ in p.calls)
+
+
+def test_fallback_respects_budget_exhaustion_cancellation_and_provider_errors(harness, monkeypatch):
+    p = harness.providers
+    label_catalog(harness, catalog_entries(4), indexed=range(1, 5))
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("file.flac", "Obscure Artist", "Deep EP", "Unindexed Cut", "Walkback Label"),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Obscure Artist", "Deep EP", "500", "Walkback Label", "42"),
+        )
+    origin = Point(
+        point_id="library:1", kind="track", name="Obscure Artist - Unindexed Cut",
+        artist="Obscure Artist", title="Unindexed Cut", library_id=1, indexed=False,
+    )
+    meta = _db_library_meta(harness.db_path)
+
+    # 1. Cosine budget exhausted right after exact + artist searches (2 calls).
+    res_cosine = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        cosine_budget=2, library_meta=meta,
+    )
+    assert res_cosine.resolved_tracks == []
+    assert res_cosine.origins[0].resolution == "missing"
+    assert not any(provider == "discogs" for provider, _, _ in p.calls)
+
+    # 2. Discogs BudgetExhausted stops cleanly without leaking exception.
+    p.calls.clear()
+    monkeypatch.setattr(discogs, "pace", lambda *args: None)
+    tracker = chain.BudgetTracker(0)
+    transport = chain._RetryOn429Transport(
+        wrapped=httpx.MockTransport(p.discogs_response), budget_tracker=tracker,
+    )
+    with httpx.Client(transport=transport) as zero_dg:
+        res_dg = seeds.resolve_move_origins(
+            [origin], "seed", client=harness.cosine, discogs_client=zero_dg, library_meta=meta,
+        )
+    assert res_dg.resolved_tracks == []
+    assert res_dg.origins[0].resolution == "missing"
+    assert [note["code"] for note in res_dg.notes] == ["S-N-NONE"]
+
+    # 3. Cancellation stops cleanly without leaking _MoveCancelled.
+    cancelled = Event()
+    orig_response = p.discogs_response
+
+    def cancel_on_label(request):
+        if request.url.path == "/labels/42/releases":
+            cancelled.set()
+        return orig_response(request)
+
+    with httpx.Client(transport=httpx.MockTransport(cancel_on_label)) as cancel_dg:
+        res_cancel = seeds.resolve_move_origins(
+            [origin], "seed", client=harness.cosine, discogs_client=cancel_dg,
+            cancelled=cancelled.is_set, library_meta=meta,
+        )
+    assert res_cancel.resolved_tracks == []
+
+    # 4. Discogs 503 outage propagates rather than fabricating a miss.
+    p.failures["/labels/42/releases"] = 503
+    with pytest.raises(discogs.DiscogsHTTPError) as exc_info:
+        seeds.resolve_move_origins(
+            [origin], "seed", client=harness.cosine, discogs_client=harness.discogs, library_meta=meta,
+        )
+    assert exc_info.value.status_code == 503
+    del p.failures["/labels/42/releases"]
+
+    # 5. discogs_client=None preserves exact existing cosine-only behavior (S-N-NONE, no library_meta call).
+    called = []
+    res_none = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=None,
+        library_meta=lambda lid: called.append(lid) or meta(lid),
+    )
+    assert res_none.resolved_tracks == []
+    assert [note["code"] for note in res_none.notes] == ["S-N-NONE"]
+    assert called == []
+
+
+def test_slice_runtime_library_meta_end_to_end_label_fallback(slice_app):
+    from tests.test_slice_api import finished, post
+
+    world = slice_app
+    with closing(storage.connect(world.cfg.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (99,?,?,?,?,?,0)",
+            ("/slice-fixture/library/obscure.flac", "Unindexed Artist Z", "Obscure EP", "Lost Cut", "Label A"),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Unindexed Artist Z", "Obscure EP", "3000", "Label A", "501"),
+        )
+    chip = world.http.get("/api/search", params={"q": "Lost Cut", "source": "library"}).json()["items"][0]
+    result = post(world, "/api/digs", {"seeds": [chip]})
+    snap = finished(world, result)["snapshot"]
+    origin = snap["step"]["origins"][0]
+    assert origin["resolution"] == "substituted"
+    assert len(origin["resolved_tracks"]) == 3
+    note = next(n for n in snap["step"]["note"] if n["code"] == "S-N-SWAP-LABEL")
+    assert note["params"]["Label"] == "Label A"
+    assert note["params"]["library"] is True
+    assert snap["picks"]
+
+
+# ---------------------------------------------------------------------------
+# Layers 1 + 2: Track-level artist/collab & Discogs canonical ANV matching
+# ---------------------------------------------------------------------------
+
+
+def test_layer1_collab_feat_and_punctuation_variants_resolve_exact_without_discogs(harness):
+    p = harness.providers
+    dumb_rain = track("5461081", "Ulla Straus & Ultrafog", "Dumb Rain")
+    space_afrika = track("sa-3", "Space Afrika", "Version 3")
+    space_afrika_feat_title = track("sa-4", "Space Afrika", "Version 4 (feat. Tibyan Mahawah Sanoh)")
+    huerco = track("hs-1", "Huerco S", "A Sea Of Love")
+    swapped_order = track("ab-1", "Beta & Alpha", "Shared Cut")
+    p.searches["Ulla & Ultrafog - dumb rain"] = [dumb_rain]
+    p.searches["Space Afrika feat. Tibyan Mahawah Sanoh - Version 3"] = [space_afrika]
+    p.searches["Space Afrika feat. Tibyan Mahawah Sanoh - Version 4"] = [space_afrika_feat_title]
+    p.searches["Huerco S. - A Sea Of Love"] = [huerco]
+    p.searches["Alpha, Beta - Shared Cut"] = [swapped_order]
+
+    cases = [
+        (Point(point_id="library:1", kind="track", name="Ulla & Ultrafog - dumb rain",
+               artist="Ulla & Ultrafog", title="dumb rain", library_id=1), "5461081"),
+        (Point(point_id="library:2", kind="track", name="Space Afrika feat. Tibyan Mahawah Sanoh - Version 3",
+               artist="Space Afrika feat. Tibyan Mahawah Sanoh", title="Version 3", library_id=2), "sa-3"),
+        (Point(point_id="library:3", kind="track", name="Space Afrika feat. Tibyan Mahawah Sanoh - Version 4",
+               artist="Space Afrika feat. Tibyan Mahawah Sanoh", title="Version 4", library_id=3), "sa-4"),
+        (Point(point_id="library:4", kind="track", name="Huerco S. - A Sea Of Love",
+               artist="Huerco S.", title="A Sea Of Love", library_id=4), "hs-1"),
+        (Point(point_id="library:5", kind="track", name="Alpha, Beta - Shared Cut",
+               artist="Alpha, Beta", title="Shared Cut", library_id=5), "ab-1"),
+    ]
+    for origin, expected_id in cases:
+        res = seeds.resolve_move_origins([origin], "seed", client=harness.cosine, discogs_client=None)
+        assert res.origins[0].resolution == "exact", origin.name
+        assert [item.id for item in res.resolved_tracks] == [expected_id]
+        assert res.notes == []
+    assert not any(provider == "discogs" for provider, _, _ in p.calls)
+
+
+def test_layer1_rejects_solo_prefix_generic_title_and_remixes():
+    assert not seeds.track_recording_matches("Ulla", "Tears", "Ulla Straus", "Tears")
+    assert not seeds.track_recording_matches("Artist", "Ending", "Artist Extended", "Ending")
+    assert not seeds.track_recording_matches("Ulla & Ultrafog", "Intro", "Ulla Straus & Ultrafog", "Intro")
+    assert not seeds.track_recording_matches("Ulla & Ultrafog", "Dumb Rain", "Ulla Straus & Ultrafog", "Dumb Rain (Remix)")
+    assert not seeds.track_recording_matches("Alpha & Beta", "Cut", "Alpha & Gamma", "Cut")
+
+
+def test_layer2_discogs_anv_resolves_solo_alias_exact_from_existing_hits(harness):
+    p = harness.providers
+    canonical = track("ulla-1", "Ulla Straus", "I Think My Tears Have Become Good")
+    # Cosine returns canonical artist on the Step 1 search, which Layer 1 rejects (solo prefix).
+    p.searches["Ulla - I Think My Tears Have Become Good"] = [canonical]
+    p.discogs["/database/search"] = {"results": [
+        {
+            "title": "Ulla Straus - Tumbling Towards A Wall",
+            "label": ["Experimedia"],
+            "uri": "/release/600",
+        }
+    ]}
+    p.discogs["/releases/600"] = {
+        "id": 600,
+        "title": "Tumbling Towards A Wall",
+        "artists": [{"id": 60, "name": "Ulla Straus", "anv": "Ulla"}],
+        "labels": [{"id": 61, "name": "Experimedia"}],
+        "tracklist": [{"position": "A1", "title": "I Think My Tears Have Become Good"}],
+    }
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("tears.flac", "Ulla", "Tumbling Towards A Wall", "I Think My Tears Have Become Good", "Experimedia"),
+        )
+    origin = Point(
+        point_id="library:1", kind="track", name="Ulla - I Think My Tears Have Become Good",
+        artist="Ulla", title="I Think My Tears Have Become Good", library_id=1, indexed=False,
+    )
+    res = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        library_meta=_db_library_meta(harness.db_path),
+    )
+    assert res.origins[0].resolution == "exact"
+    assert [item.id for item in res.resolved_tracks] == ["ulla-1"]
+    assert res.notes == []
+    # Never walked the label catalog because canonical exact match succeeded.
+    assert not any(path.startswith("/labels/") for _, path, _ in p.calls)
+    # Matched directly out of Step 1's exact_hits without re-searching cosine.club.
+    cosine_queries = [params["q"] for provider, path, params in p.calls if provider == "cosine" and path == "/search"]
+    assert cosine_queries == ["Ulla - I Think My Tears Have Become Good", "Ulla"]
+
+
+def test_layer2_discogs_anv_handles_unrelated_alias_exact_and_canonical_artist_swap(harness):
+    p = harness.providers
+    # 1. Exact track found under canonical name via 1 extra cosine search.
+    pod_exact = track("pod-1", "Prince Of Denmark", "Deep Cut")
+    p.searches["Prince Of Denmark - Deep Cut"] = [pod_exact]
+    p.discogs["/releases/700"] = {
+        "id": 700,
+        "title": "Alias EP",
+        "artists": [{"id": 70, "name": "Prince Of Denmark", "anv": "Traumprinz"}],
+        "labels": [{"id": 71, "name": "Giegling"}],
+        "tracklist": [{"position": "A1", "title": "Deep Cut"}, {"position": "A2", "title": "Unindexed Bonus"}],
+    }
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("deep.flac", "Traumprinz", "Alias EP", "Deep Cut", "Giegling"),
+        )
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (2,?,?,?,?,?,0)",
+            ("bonus.flac", "Traumprinz", "Alias EP", "Unindexed Bonus", "Giegling"),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Traumprinz", "Alias EP", "700", "Giegling", "71"),
+        )
+    meta = _db_library_meta(harness.db_path)
+    exact_origin = Point(
+        point_id="library:1", kind="track", name="Traumprinz - Deep Cut",
+        artist="Traumprinz", title="Deep Cut", library_id=1, indexed=False,
+    )
+    res_exact = seeds.resolve_move_origins(
+        [exact_origin], "seed", client=harness.cosine, discogs_client=harness.discogs, library_meta=meta,
+    )
+    assert res_exact.origins[0].resolution == "exact"
+    assert [item.id for item in res_exact.resolved_tracks] == ["pod-1"]
+    assert res_exact.notes == []
+
+    # 2. Track itself unindexed, but canonical artist (Prince Of Denmark) has indexed tracks -> S-N-SWAP-FILE.
+    p.searches["Prince Of Denmark"] = [pod_exact, track("pod-2", "Prince Of Denmark", "Another Track")]
+    bonus_origin = Point(
+        point_id="library:2", kind="track", name="Traumprinz - Unindexed Bonus",
+        artist="Traumprinz", title="Unindexed Bonus", library_id=2, indexed=False,
+    )
+    res_swap = seeds.resolve_move_origins(
+        [bonus_origin], "seed", client=harness.cosine, discogs_client=harness.discogs, library_meta=meta,
+    )
+    assert res_swap.origins[0].resolution == "substituted"
+    assert [item.id for item in res_swap.resolved_tracks] == ["pod-1", "pod-2"]
+    assert [note["code"] for note in res_swap.notes] == ["S-N-SWAP-FILE"]
+    assert res_swap.notes[0]["params"]["Artist"] == "Prince Of Denmark"
+
+
+def test_api_search_links_library_row_to_cosine_hit_via_layer1(slice_app):
+    world = slice_app
+    world.providers._track("5461081", "Ulla Straus & Ultrafog", "Dumb Rain", video="rKxiEA0AGwk")
+    with closing(storage.connect(world.cfg.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (8054,?,?,?,?,?,NULL)",
+            ("/music/dumb-rain.flac", "Ulla & Ultrafog", "It Means a Lot", "dumb rain", "Motion Ward"),
+        )
+    response = world.http.get("/api/search", params={"q": "dumb rain", "source": "all"}).json()
+    lib_item = next(item for item in response["items"] if item["library_id"] == 8054)
+    assert lib_item["indexed"] is True
+    assert lib_item["cosine_id"] == "5461081"
+    assert lib_item["video_id"] == "rKxiEA0AGwk"

@@ -342,6 +342,7 @@ def run_move(
     exclusions: Exclusions, seed_budget: int = 10,
     near_limit: int = 25, further_limit: int = 25, branch_limit: int = 3,
     cancelled: Callable[[], bool] | None = None,
+    library_meta: Callable[[int], dict[str, Any] | None] | None = None,
 ) -> Iterator[MoveEvent]:
     """Resolve and stream admitted GUI picks, without database or export writes.
 
@@ -361,7 +362,7 @@ def run_move(
         return
     resolution = _seeds.resolve_move_origins(
         origins, move, client=client, discogs_client=discogs_client, seed_budget=seed_budget,
-        cancelled=is_cancelled,
+        cancelled=is_cancelled, library_meta=library_meta,
     )
     if is_cancelled():
         return
@@ -429,6 +430,7 @@ def run_deepen(
     exclusions: Exclusions, seed_budget: int = 10,
     near_limit: int = 25, further_limit: int = 25, branch_limit: int = 3,
     cancelled: Callable[[], bool] | None = None,
+    library_meta: Callable[[int], dict[str, Any] | None] | None = None,
 ) -> Iterator[MoveEvent]:
     """Stream hop-1 Discogs-branch picks for a focused deepen child step."""
     from .chain import deepen_move_batch
@@ -460,7 +462,7 @@ def run_deepen(
         resolution = _seeds.resolve_move_origins(
             [p.model_copy(update={"resolved_tracks": None, "resolution": None}) for p in origins],
             parent_step["move"], client=client, discogs_client=discogs_client,
-            seed_budget=seed_budget, cancelled=is_cancelled,
+            seed_budget=seed_budget, cancelled=is_cancelled, library_meta=library_meta,
         )
     else:
         resolution = Resolution(origins=origins, resolved_tracks=resolved_tracks, seed_to_origin=seed_to_origin)

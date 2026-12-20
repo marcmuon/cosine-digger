@@ -132,6 +132,8 @@ export const strings = Object.freeze({
   "S-HDR-RERUN-LATER": "Re-run later as step {m}",
   "S-N-SWAP-FILE": "Your file '{seed}' isn't on cosine.club. Using {n} indexed {Artist} tracks instead: {titles}.",
   "S-N-SWAP-TEXT": "'{seed}' isn't on cosine.club. Using {n} indexed {Artist} tracks instead: {titles}.",
+  "S-N-SWAP-LABEL": "Your file '{seed}' and {Artist} aren't on cosine.club. Using {n} indexed tracks from its label, {Label}: {titles}.",
+  "S-N-SWAP-CREDIT": "Your file '{seed}' isn't on cosine.club. Using {n} indexed tracks credited to {Person} ({role}) from the same release: {titles}.",
   "S-N-CLOSEST": "'{seed}' matched '{Artist - Title}', the closest version on cosine.club.",
   "S-N-DROPPED": "'{seed}' isn't on cosine.club and has no stand-in, so this step uses your other seeds.",
   "S-N-UNCHECKED": "'{seed}' wasn't checked: this step used all its cosine.club lookups on your other seeds.",
@@ -430,6 +432,8 @@ export const strings = Object.freeze({
   "S-HDR-SEED-MORE": "Sounds like {n} seeds: {s1}, {s2}, {s3} and {k} more",
   "S-HDR-PROGRESS-FURTHER": "going one step further · {i} so far",
   "S-N-SWAP-FILE-1": "Your file '{seed}' isn't on cosine.club. Using 1 indexed {Artist} track instead: {t1}.",
+  "S-N-SWAP-LABEL-1": "Your file '{seed}' and {Artist} aren't on cosine.club. Using 1 indexed track from its label, {Label}: {t1}.",
+  "S-N-SWAP-CREDIT-1": "Your file '{seed}' isn't on cosine.club. Using 1 indexed track credited to {Person} ({role}) from the same release: {t1}.",
   "S-E-STOPPED-EMPTY": "This move stopped when the app closed before any tracks arrived.",
   "S-ROW-ALSO-MANY": "also in steps {n}, {m}",
   "S-ROW-PLAY": "▶ Play",
@@ -597,6 +601,20 @@ export function text(id, params = {}) {
       break;
     case 'S-N-SWAP-FILE':
       if (Number(values.n) === 1) template = strings['S-N-SWAP-FILE-1'];
+      break;
+    case 'S-N-SWAP-LABEL':
+      if (Number(values.n) === 1) template = strings['S-N-SWAP-LABEL-1'];
+      if (values.library === false) template = template.replace(/^Your file /, '');
+      break;
+    case 'S-N-SWAP-LABEL-1':
+      if (values.library === false) template = template.replace(/^Your file /, '');
+      break;
+    case 'S-N-SWAP-CREDIT':
+      if (Number(values.n) === 1) template = strings['S-N-SWAP-CREDIT-1'];
+      if (values.library === false) template = template.replace(/^Your file /, '');
+      break;
+    case 'S-N-SWAP-CREDIT-1':
+      if (values.library === false) template = template.replace(/^Your file /, '');
       break;
     case 'S-N-LABEL-FEW':
       if (Number(values.m) === 1) template = 'Only {m} of the newest releases on {Label} is on cosine.club, so this step leans on it.';

@@ -423,6 +423,20 @@ class SliceRuntime:
         with closing(storage.connect(self._db_path)) as conn:
             return storage.get_step_content(conn, step_id)
 
+    def _library_meta(self, library_id: int) -> dict | None:
+        with closing(storage.connect(self._db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """SELECT t.artist, t.album, t.title, t.label,
+                          d.discogs_release_id, d.discogs_label, d.discogs_label_id, d.discogs_url
+                   FROM tracks t
+                   LEFT JOIN discogs_cache d
+                     ON d.artist = t.artist AND d.album = t.album
+                   WHERE t.id = ?""",
+                (library_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
     def _hubs(self, worker, step_id):
         snapshot = self._snapshot(step_id)
         existing = {hub["hub_key"]: hub for hub in snapshot["hubs"]}
@@ -494,12 +508,12 @@ class SliceRuntime:
                     events = iter(_run_deepen(
                         parent_content["step"], parent_content["picks"],
                         client=move_client, discogs_client=metadata, exclusions=exclusions,
-                        cancelled=worker.cancelled.is_set,
+                        cancelled=worker.cancelled.is_set, library_meta=self._library_meta,
                     ))
                 else:
                     events = iter(_run_move(origins, step["move"], step["further"], client=move_client,
                                             discogs_client=metadata, exclusions=exclusions,
-                                            cancelled=worker.cancelled.is_set))
+                                            cancelled=worker.cancelled.is_set, library_meta=self._library_meta))
                 if hasattr(events, "close"):
                     stack.callback(events.close)
                 for event in events:

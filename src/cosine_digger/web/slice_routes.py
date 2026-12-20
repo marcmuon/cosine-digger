@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from fastapi import HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
-from .. import api, keep_bridges, storage, youtube
+from .. import api, keep_bridges, seeds, storage, youtube
 from ..client import CosineClientError, CosineHTTPError, CosineKeyMissing, failure
 from ..config import usable_key
 from ..slice_types import MoveKind, Point, StepIdentity
@@ -410,9 +410,24 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
                     # about was replaced meanwhile), so the page never takes it for a newer key's.
                     note["key_revision"] = key_result(token, note["state"])
                 notes.append(note)
-        indexed = {item["track_key"]: item for item in items if item["library_id"] is None and item["cosine_id"]}
+        cosine_items = [item for item in items if item["library_id"] is None and item["cosine_id"]]
+        indexed = {item["track_key"]: item for item in cosine_items}
         for item in items:
-            if item["library_id"] is not None and (match := indexed.get(item["track_key"])) is not None:
+            if item["library_id"] is None:
+                continue
+            match = indexed.get(item["track_key"])
+            if match is None:
+                match = next(
+                    (
+                        candidate for candidate in cosine_items
+                        if seeds.track_recording_matches(
+                            item["artist"] or "", item["title"] or "",
+                            candidate["artist"] or "", candidate["title"] or "",
+                        )
+                    ),
+                    None,
+                )
+            if match is not None:
                 item.update(indexed=True, cosine_id=match["cosine_id"], video_id=match["video_id"])
         return redact({"query": query, "source": source, "items": items, "notes": notes, "more": False})
 

@@ -66,9 +66,11 @@ def _fallback_discogs_search(seed: str, client: CosineClient, limit: int = 5) ->
     return _seeds._fallback_discogs_search(seed, client, limit, notify=console.print)
 
 
-def resolve_seed(seed: str, client: CosineClient, max_per_release: int = 5) -> list[Track]:
+def resolve_seed(seed: str, client: CosineClient, max_per_release: int = 5, *,
+                 discogs_client=None) -> list[Track]:
     """Resolve one seed, printing progress to the console."""
-    return _seeds.resolve_seed(seed, client, max_per_release=max_per_release, notify=console.print)
+    return _seeds.resolve_seed(seed, client, max_per_release=max_per_release,
+                               notify=console.print, discogs_client=discogs_client)
 
 
 def _normalize_artist(name: str) -> str:

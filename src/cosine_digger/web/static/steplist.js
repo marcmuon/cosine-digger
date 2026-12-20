@@ -372,7 +372,7 @@ function mountList(root, {store, h, text, clock}, slim) {
         if (Object.hasOwn(factsNotes, note.code)) message = text(factsNotes[note.code]);
         else try { message = text(note.code, params) || note.message; } catch { message = note.message; }
         const line = h('p', {className: 'steplist-note'}, '! ', message);
-        if (['S-N-SWAP-FILE', 'S-N-NONE'].includes(note.code)) line.append(' ',
+        if (['S-N-SWAP-FILE', 'S-N-SWAP-LABEL', 'S-N-SWAP-CREDIT', 'S-N-NONE'].includes(note.code)) line.append(' ',
           button('seed', text('S-E-EMPTY-BTN-SEED'), {'data-seed': note.params?.seed}));
         return line;
       }), ...(hiddenLine ? [h('p', {className: 'steplist-hidden'}, hiddenLine)] : []));
