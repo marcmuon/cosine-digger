@@ -1257,6 +1257,13 @@ def make_runner(cfg: AppConfig, **deps) -> Callable[[str, datetime], str]:
                 incremental_scan(cfg.music_dir, cfg.db_path, read_tags=True)
             except Exception:
                 pass
+        if job == "daily" and cfg.plex_url and cfg.plex_token:
+            try:
+                from .taste import incremental_plex_sync
+
+                incremental_plex_sync(cfg.plex_url, cfg.plex_token, cfg.db_path)
+            except Exception:
+                pass
         return run_outcome(run_playlist(job, cfg=cfg, **deps))
 
     return run

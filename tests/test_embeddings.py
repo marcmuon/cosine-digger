@@ -1281,3 +1281,70 @@ def test_astra_remediation_regressions(tmp_path, monkeypatch):
         assert taste.incremental_scan(music, scan_db, read_tags=True) == (0, 2)
     with closing(storage.connect(scan_db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM taste_signals").fetchone()[0] > 0
+
+
+def test_incremental_plex_sync_and_multitoken_library_search(tmp_path):
+    import httpx
+    from fastapi.testclient import TestClient
+    from cosine_digger import config, taste
+    from cosine_digger.web.app import create_app
+
+    sections_xml = '<MediaContainer><Directory key="4" type="artist" title="Music"/></MediaContainer>'
+    albums_xml = (
+        '<MediaContainer totalSize="2">'
+        '<Directory ratingKey="100" studio="Quiet Label" year="2026"><Genre tag="Ambient"/></Directory>'
+        '<Directory ratingKey="200" studio="Dog Label" year="2026"><Genre tag="Indie"/></Directory>'
+        '</MediaContainer>'
+    )
+    tracks_xml = (
+        '<MediaContainer totalSize="2">'
+        '<Track ratingKey="32828" parentRatingKey="100" grandparentTitle="Ultrafog" parentTitle="Faces, Forgotten" '
+        'title="Iris" index="1" duration="240000" addedAt="1797371968"><Media bitrate="1411"/></Track>'
+        '<Track ratingKey="32839" parentRatingKey="200" grandparentTitle="Jemima" parentTitle="Even the Dog Knows" '
+        'title="Drag" index="6" duration="185000" addedAt="1797373990"><Media bitrate="320"/></Track>'
+        '</MediaContainer>'
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.headers.get("X-Plex-Token") == "secret-tok"
+        if req.url.path == "/library/sections":
+            return httpx.Response(200, text=sections_xml)
+        if req.url.path == "/library/sections/4/all" and req.url.params.get("type") == "9":
+            return httpx.Response(200, text=albums_xml)
+        if req.url.path == "/library/sections/4/all" and req.url.params.get("type") == "10":
+            return httpx.Response(200, text=tracks_xml)
+        return httpx.Response(404)
+
+    db_path = tmp_path / "plex.db"
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    added_ids: list[int] = []
+    added, total = taste.incremental_plex_sync(
+        "http://plex.local:32400", "secret-tok", db_path, added_ids_out=added_ids, client=mock_client
+    )
+    assert (added, total) == (2, 2)
+    assert len(added_ids) == 2
+
+    # Idempotent on repeat sync and preserves existing cosine_verified
+    with closing(storage.connect(db_path)) as conn:
+        conn.execute("UPDATE tracks SET cosine_verified = 1, cosine_track_id = 'cid-1' WHERE path = 'plex:32828'")
+        conn.commit()
+    assert taste.incremental_plex_sync("http://plex.local:32400", "secret-tok", db_path, client=mock_client) == (0, 2)
+    with closing(storage.connect(db_path)) as conn:
+        row = conn.execute("SELECT artist, title, album, label, genre, cosine_track_id FROM tracks WHERE path = 'plex:32828'").fetchone()
+        assert row == ("Ultrafog", "Iris", "Faces, Forgotten", "Quiet Label", "Ambient", "cid-1")
+        assert conn.execute("SELECT COUNT(*) FROM taste_signals").fetchone()[0] > 0
+
+    # Multi-token library search matches both "ultrafog iris" and artist+album "jemima even the dog knows"
+    cfg = config.load_config({"HOME": str(tmp_path), "COSINE_DIGGER_DB": str(db_path)})
+    app = create_app(cfg, scheduler=False)
+    with TestClient(app, base_url="http://127.0.0.1") as web:
+        r1 = web.get("/api/search", params={"q": "ultrafog iris", "source": "library"}).json()["items"]
+        assert [i["name"] for i in r1] == ["Ultrafog - Iris"]
+        assert r1[0]["library_source"] == "plex"
+
+        r2 = web.get("/api/search", params={"q": "jemima even the dog knows", "source": "library"}).json()["items"]
+        assert [i["name"] for i in r2] == ["Jemima - Drag"]
+        assert r2[0]["library_source"] == "plex"
+
+        r3 = web.get("/api/search", params={"q": "Ultrafog - Iris", "source": "library"}).json()["items"]
+        assert [i["name"] for i in r3] == ["Ultrafog - Iris"]

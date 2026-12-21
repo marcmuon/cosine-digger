@@ -192,6 +192,53 @@ LIBRARY_SEARCH_SQL = """
     LIMIT :limit"""
 
 
+_LIBRARY_HAYSTACK = (
+    "COALESCE(artist,'') || ' ' || COALESCE(title,'') || ' ' || COALESCE(album,'') || ' | ' || "
+    "COALESCE(artist,'') || ' - ' || COALESCE(title,'')"
+)
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _search_library_tracks(
+    conn: sqlite3.Connection, query: str, limit: int = LIBRARY_SEARCH_LIMIT
+) -> list[sqlite3.Row]:
+    exact = _escape_like(query)
+    params: dict[str, str | int] = {
+        "exact": exact,
+        "prefix": exact + "%",
+        "contains": "%" + exact + "%",
+        "limit": limit,
+    }
+    tokens = [t for t in re.split(r"[\s\-–—]+", query.strip()) if t][:8]
+    if len(tokens) <= 1:
+        return conn.execute(LIBRARY_SEARCH_SQL, params).fetchall()
+    tok_clauses = []
+    for idx, tok in enumerate(tokens):
+        key = f"tok_{idx}"
+        params[key] = "%" + _escape_like(tok) + "%"
+        tok_clauses.append(f"{_LIBRARY_HAYSTACK} LIKE :{key} ESCAPE '\\'")
+    sql = f"""
+        SELECT *, CASE
+            WHEN artist LIKE :exact ESCAPE '\\' THEN 0
+            WHEN title LIKE :exact ESCAPE '\\' OR artist || ' - ' || title LIKE :exact ESCAPE '\\'
+                 OR artist || ' ' || title LIKE :exact ESCAPE '\\' THEN 1
+            WHEN artist LIKE :prefix ESCAPE '\\' THEN 2
+            WHEN title LIKE :prefix ESCAPE '\\' THEN 3
+            WHEN COALESCE(artist,'') || ' ' || COALESCE(title,'') || ' | ' || COALESCE(artist,'') || ' - ' ||
+                 COALESCE(title,'') LIKE :contains ESCAPE '\\' THEN 4
+            WHEN {_LIBRARY_HAYSTACK} LIKE :contains ESCAPE '\\' THEN 5
+            ELSE 6 END AS match_rank
+        FROM tracks
+        WHERE {_LIBRARY_HAYSTACK} LIKE :contains ESCAPE '\\'
+           OR ({' AND '.join(tok_clauses)})
+        ORDER BY match_rank, artist COLLATE NOCASE, title COLLATE NOCASE, id
+        LIMIT :limit"""
+    return conn.execute(sql, params).fetchall()
+
+
 SEARCH_NOTES = {
     "missing": ("S-SB-NOKEY", "Add your cosine.club key to search."),
     "rejected": ("S-SB-KEY-REJECTED", "cosine.club didn't accept your key. Fix it to search and dig."),
@@ -379,9 +426,7 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
         if source in {"library", "all"} and not is_url:
             with closing(storage.connect(get_config().db_path)) as conn:
                 conn.row_factory = sqlite3.Row
-                exact = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-                rows = conn.execute(LIBRARY_SEARCH_SQL, {"exact": exact, "prefix": exact + "%", "contains": "%" + exact + "%",
-                                                         "limit": LIBRARY_SEARCH_LIMIT}).fetchall()
+                rows = _search_library_tracks(conn, query)
                 items.extend(_library_point(row).to_dict() for row in rows)
         if source in {"cosine", "all"}:
             config = get_config()  # one snapshot: the verdict below is about the key this search sends

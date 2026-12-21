@@ -425,6 +425,179 @@ def incremental_scan(
         conn.close()
 
 
+_PLEX_ASCII_DIGITS = re.compile(r"^[0-9]+$")
+
+
+def incremental_plex_sync(
+    plex_url: str,
+    plex_token: str,
+    db_path: str | Path,
+    *,
+    on_progress=None,
+    added_ids_out: list[int] | None = None,
+    batch_size: int = 100,
+    cancelled=None,
+    timeout: float = 20.0,
+    client=None,
+) -> tuple[int, int]:
+    """Incrementally sync new music tracks from a Plex server into taste.db.
+
+    Read-only against Plex: fetches XML metadata for music sections and inserts
+    only tracks whose ``plex:<ratingKey>`` path is not yet in ``tracks``.
+    Existing rows and their verification/embedding records are preserved.
+    """
+    import xml.etree.ElementTree as ET
+    import httpx
+    from .config import _validate_plex_url
+
+    base_url = _validate_plex_url(plex_url)
+    token = (plex_token or "").strip()
+    if not token:
+        raise ValueError("PLEX_TOKEN must not be empty")
+
+    headers = {"X-Plex-Token": token, "Accept": "application/xml"}
+
+    def _get_xml(http: httpx.Client, path: str, params: dict | None = None) -> ET.Element:
+        resp = http.get(f"{base_url}{path}", params=params, headers=headers)
+        resp.raise_for_status()
+        return ET.fromstring(resp.text)
+
+    def _iter_pages(http: httpx.Client, path: str, params: dict, tag: str, page_size: int = 2000):
+        offset = 0
+        while True:
+            if cancelled is not None and cancelled():
+                return
+            q = dict(params)
+            q["X-Plex-Container-Start"] = offset
+            q["X-Plex-Container-Size"] = page_size
+            root = _get_xml(http, path, q)
+            items = root.findall(tag)
+            if not items:
+                return
+            yield from items
+            offset += len(items)
+            raw_total = root.get("totalSize")
+            if raw_total is not None and raw_total.isdigit() and offset >= int(raw_total):
+                return
+            if len(items) < page_size:
+                return
+
+    conn = storage.connect(Path(db_path))
+    try:
+        _migrate_schema(conn)
+        known_paths = {
+            row[0] for row in conn.execute("SELECT path FROM tracks WHERE path LIKE 'plex:%'")
+        }
+        new_count = 0
+        pending: list[tuple] = []
+
+        def _flush_pending() -> None:
+            nonlocal new_count
+            if not pending:
+                return
+            if cancelled is not None and cancelled():
+                pending.clear()
+                return
+            with conn:
+                for row_vals in pending:
+                    cur = conn.execute(
+                        """INSERT INTO tracks
+                           (path, filename, folder, size_bytes, mtime,
+                            artist, album, title, track_no, label, year, genre,
+                            duration_s, bitrate, source, title_source)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(path) DO NOTHING""",
+                        row_vals,
+                    )
+                    if cur.rowcount == 1:
+                        new_count += 1
+                        if added_ids_out is not None and cur.lastrowid is not None:
+                            added_ids_out.append(int(cur.lastrowid))
+                        if on_progress:
+                            on_progress(new_count)
+            pending.clear()
+
+        owns_client = client is None
+        http = client if client is not None else httpx.Client(
+            trust_env=False, follow_redirects=False, timeout=timeout
+        )
+        try:
+            sections_root = _get_xml(http, "/library/sections")
+            music_sections = [
+                d.get("key")
+                for d in sections_root.findall("Directory")
+                if d.get("type") == "artist" and d.get("key") and _PLEX_ASCII_DIGITS.fullmatch(d.get("key", ""))
+            ]
+            now_iso = datetime.now(tz=timezone.utc).isoformat()
+            for sec in music_sections:
+                if cancelled is not None and cancelled():
+                    break
+                album_meta: dict[str, tuple[str | None, str | None, str | None]] = {}
+                for alb in _iter_pages(http, f"/library/sections/{sec}/all", {"type": 9}, "Directory"):
+                    ak = alb.get("ratingKey") or ""
+                    if not ak:
+                        continue
+                    studio = (alb.get("studio") or "").strip() or None
+                    g_el = alb.find("Genre")
+                    a_genre = (g_el.get("tag") or "").strip() or None if g_el is not None else None
+                    a_year = (alb.get("year") or "").strip() or None
+                    album_meta[ak] = (studio, a_genre, a_year)
+
+                for tr in _iter_pages(http, f"/library/sections/{sec}/all", {"type": 10}, "Track"):
+                    rk = tr.get("ratingKey") or ""
+                    if not _PLEX_ASCII_DIGITS.fullmatch(rk):
+                        continue
+                    path_str = f"plex:{rk}"
+                    if path_str in known_paths:
+                        continue
+                    known_paths.add(path_str)
+
+                    artist = (tr.get("originalTitle") or tr.get("grandparentTitle") or "").strip() or None
+                    album = (tr.get("parentTitle") or "").strip() or None
+                    title = (tr.get("title") or "").strip() or None
+                    track_no = (tr.get("index") or "").strip() or None
+                    parent_key = tr.get("parentRatingKey") or ""
+                    a_studio, a_genre, a_year = album_meta.get(parent_key, (None, None, None))
+                    year = (tr.get("parentYear") or tr.get("year") or a_year or "").strip() or None
+                    g_el = tr.find("Genre")
+                    genre = ((g_el.get("tag") or "").strip() or None) if g_el is not None else a_genre
+                    raw_dur = tr.get("duration") or ""
+                    duration_s = int(raw_dur) / 1000.0 if raw_dur.isdigit() else None
+                    media = tr.find("Media")
+                    raw_br = (media.get("bitrate") or "") if media is not None else ""
+                    bitrate = int(raw_br) if raw_br.isdigit() else None
+                    raw_added = tr.get("addedAt") or ""
+                    mtime = (
+                        datetime.fromtimestamp(int(raw_added), tz=timezone.utc).isoformat()
+                        if raw_added.isdigit()
+                        else now_iso
+                    )
+                    pending.append((
+                        path_str, None, album, None, mtime,
+                        artist, album, title, track_no, a_studio, year, genre,
+                        duration_s, bitrate, "plex", "plex",
+                    ))
+                    if len(pending) >= max(1, batch_size):
+                        _flush_pending()
+        finally:
+            if owns_client:
+                http.close()
+
+        _flush_pending()
+
+        total = conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+        if new_count > 0 or (
+            total > 0
+            and conn.execute("SELECT 1 FROM taste_signals LIMIT 1").fetchone() is None
+        ):
+            with conn:
+                _compute_signals(conn)
+
+        return new_count, total
+    finally:
+        conn.close()
+
+
 def build_taste_db(manifest_path: str | Path, db_path: str | Path) -> sqlite3.Connection:
     """Read a JSONL manifest and build a SQLite taste database.
 

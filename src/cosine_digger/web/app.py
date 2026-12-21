@@ -224,19 +224,33 @@ def create_app(
             if scheduler:
                 loop = schedule.SchedulerLoop(cfg, playlists.make_runner(cfg), cfg.db_path)
                 loop.start()
-            if fixtures is None and cfg.music_dir and cfg.music_dir.is_dir():
-                scan_dir = cfg.music_dir
+            has_local_dir = bool(cfg.music_dir and cfg.music_dir.is_dir())
+            has_plex = bool(cfg.plex_url and cfg.plex_token)
+            if fixtures is None and (has_local_dir or has_plex):
+                scan_dir = cfg.music_dir if has_local_dir else None
+                scan_plex_url = cfg.plex_url if has_plex else None
+                scan_plex_token = cfg.plex_token if has_plex else None
                 scan_db = cfg.db_path
 
                 def _startup_scan() -> None:
                     if startup_stop.is_set():
                         return
-                    try:
-                        from ..taste import incremental_scan
+                    if scan_dir is not None:
+                        try:
+                            from ..taste import incremental_scan
 
-                        incremental_scan(scan_dir, scan_db, read_tags=True, cancelled=startup_stop.is_set)
-                    except Exception:
-                        logger.warning("Background startup library scan skipped", exc_info=True)
+                            incremental_scan(scan_dir, scan_db, read_tags=True, cancelled=startup_stop.is_set)
+                        except Exception:
+                            logger.warning("Background startup library scan skipped", exc_info=True)
+                    if scan_plex_url and scan_plex_token and not startup_stop.is_set():
+                        try:
+                            from ..taste import incremental_plex_sync
+
+                            incremental_plex_sync(
+                                scan_plex_url, scan_plex_token, scan_db, cancelled=startup_stop.is_set
+                            )
+                        except Exception:
+                            logger.warning("Background startup Plex sync skipped", exc_info=True)
 
                 startup_scan_thread = threading.Thread(target=_startup_scan, name="digger-startup-scan", daemon=True)
                 startup_scan_thread.start()
@@ -943,10 +957,22 @@ def create_app(
     @app.post("/api/library/scan")
     def scan(body: Scan):
         path = Path(body.path).expanduser() if body.path else cfg.music_dir
-        if path is None or not path.is_dir():
+        use_plex = (not body.path) and (path is None or not path.is_dir()) and bool(cfg.plex_url and cfg.plex_token)
+        if not use_plex and (path is None or not path.is_dir()):
             raise HTTPException(400, "Music directory must exist")
 
         def action(conn, emit):
+            if use_plex:
+                from ..taste import incremental_plex_sync
+
+                added, total = incremental_plex_sync(
+                    cfg.plex_url,
+                    cfg.plex_token,
+                    cfg.db_path,
+                    on_progress=lambda count: emit("progress", {"message": f"Synced {count} new Plex tracks"}),
+                )
+                return {"added": added, "total": total}
+
             from .. import embeddings as _emb
             from ..taste import incremental_scan
 

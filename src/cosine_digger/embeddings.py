@@ -712,13 +712,30 @@ class MERTEncoder:
         self._infer_lock = threading.Lock()
         self.num_windows = num_windows
         self.window_s = window_s
-        local_only = not download
-        self._processor = Wav2Vec2FeatureExtractor.from_pretrained(
-            hf_model, revision=revision, trust_remote_code=True, local_files_only=local_only
-        )
-        self._model = AutoModel.from_pretrained(
-            hf_model, revision=revision, trust_remote_code=True, local_files_only=local_only
-        )
+        try:
+            self._processor = Wav2Vec2FeatureExtractor.from_pretrained(
+                hf_model, revision=revision, trust_remote_code=True, local_files_only=True
+            )
+            self._model = AutoModel.from_pretrained(
+                hf_model,
+                revision=revision,
+                trust_remote_code=True,
+                local_files_only=True,
+                use_safetensors=False,
+            )
+        except OSError:
+            if not download:
+                raise
+            self._processor = Wav2Vec2FeatureExtractor.from_pretrained(
+                hf_model, revision=revision, trust_remote_code=True, local_files_only=False
+            )
+            self._model = AutoModel.from_pretrained(
+                hf_model,
+                revision=revision,
+                trust_remote_code=True,
+                local_files_only=False,
+                use_safetensors=False,
+            )
         self._model.eval()
         self._device = "cpu"
         if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
@@ -2626,19 +2643,6 @@ def make_hop2_reranker(
             return candidates, []
 
         active_encoder = encoder
-        if active_encoder is None and allow_live_previews:
-            if target_model == MERT_MODEL_ID and has_mert_extra():
-                try:
-                    active_encoder = get_cached_encoder(MERT_MODEL_ID, download=True)
-                except Exception:
-                    active_encoder = None
-            if active_encoder is None and has_audio_extra():
-                cached_model = models_cache_dir() / DISCOGS_EFFNET_FILENAME
-                if cached_model.exists():
-                    try:
-                        active_encoder = get_cached_encoder(DEFAULT_MODEL_ID, download=False)
-                    except Exception:
-                        active_encoder = None
 
         seed_vecs: dict[str, Any] = {}
         seed_models: dict[str, str] = {}
@@ -2652,6 +2656,45 @@ def make_hop2_reranker(
             ).fetchone()
             if not has_table:
                 return candidates, []
+
+            if active_encoder is None and allow_live_previews:
+                has_usable_source = False
+                for info in resolution.acoustic_origins.values():
+                    lib_id = info.get("library_id")
+                    if lib_id is None:
+                        continue
+                    has_cached = conn.execute(
+                        "SELECT 1 FROM track_embeddings WHERE entity_kind='library' AND entity_id=? LIMIT 1",
+                        (str(lib_id),),
+                    ).fetchone()
+                    if has_cached is not None:
+                        has_usable_source = True
+                        break
+                    row = conn.execute(
+                        "SELECT path FROM tracks WHERE id = ?", (int(lib_id),)
+                    ).fetchone()
+                    raw_path = str(row[0] or "") if row is not None else ""
+                    if raw_path.startswith("plex:"):
+                        if plex_url and plex_token:
+                            has_usable_source = True
+                            break
+                    elif raw_path and Path(raw_path).is_file():
+                        has_usable_source = True
+                        break
+                if not has_usable_source:
+                    return candidates, []
+                if target_model == MERT_MODEL_ID and has_mert_extra():
+                    try:
+                        active_encoder = get_cached_encoder(MERT_MODEL_ID, download=True)
+                    except Exception:
+                        active_encoder = None
+                if active_encoder is None and has_audio_extra():
+                    cached_model = models_cache_dir() / DISCOGS_EFFNET_FILENAME
+                    if cached_model.exists():
+                        try:
+                            active_encoder = get_cached_encoder(DEFAULT_MODEL_ID, download=False)
+                        except Exception:
+                            active_encoder = None
 
             for origin_id, info in resolution.acoustic_origins.items():
                 if cancelled is not None and cancelled():
