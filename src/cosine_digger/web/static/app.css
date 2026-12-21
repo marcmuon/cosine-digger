@@ -1464,6 +1464,7 @@ html { font-size: 16px; }
 .slice-shell #trail-region { grid-column: 1; grid-row: 1; }
 .slice-shell #step-region, .slice-shell #territory-region { grid-column: 2; grid-row: 1; }
 .slice-shell .dig-right {
+  position: relative;
   grid-column: 3;
   grid-row: 1;
   display: grid;
@@ -1471,6 +1472,20 @@ html { font-size: 16px; }
   gap: 8px;
   min-width: 240px;
   min-height: 0;
+}
+.slice-shell .dig-right-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -8px;
+  width: 8px;
+  cursor: col-resize;
+  z-index: 4;
+  touch-action: none;
+}
+.slice-shell .dig-right-resizer:hover,
+.slice-shell .dig-right-resizer.is-dragging {
+  background: linear-gradient(to right, transparent 3px, var(--amber) 3px, var(--amber) 5px, transparent 5px);
 }
 /* O14.7: windows under 900 px tall split the right column so the inspector stays readable. */
 @media (max-height: 899px) {
@@ -1563,10 +1578,13 @@ html { font-size: 16px; }
 .slice-shell input, .slice-shell textarea { caret-color: var(--focus); }
 
 @media (min-width: 1280px) {
-  .slice-shell #main { --trail-width: 240px; --right-width: 320px; --map-height: 280px; }
+  .slice-shell #main { --trail-width: 240px; --right-width: 380px; --map-height: 280px; }
 }
 @media (min-width: 1440px) {
-  .slice-shell #main { --trail-width: 260px; --right-width: 360px; --map-height: 300px; }
+  .slice-shell #main { --trail-width: 260px; --right-width: 460px; --map-height: 310px; }
+}
+@media (min-width: 1680px) {
+  .slice-shell #main { --trail-width: 260px; --right-width: 520px; --map-height: 330px; }
 }
 @media (max-width: 1099px) {
   .slice-shell #player-region { grid-template-columns: 204px minmax(0, 1fr) 200px; }
@@ -1574,6 +1592,7 @@ html { font-size: 16px; }
   .slice-shell #spectrum { display: none; }
   .slice-shell #narrow-notice { display: block; }
   .slice-shell .dig-grid { min-width: 692px; grid-template-columns: 56px minmax(320px, 1fr) 300px; }
+  .slice-shell .dig-right-resizer { display: none; }
 }
 @media (max-height: 399px) {
   .slice-shell .titlebar { display: none; }

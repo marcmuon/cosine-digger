@@ -271,9 +271,13 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
     const step = selectors.viewedStep(s);
     if (!step || s.ui.route.page !== 'dig') return;
     const point = selectors.selectedPoint(s), picks = selectors.orderedPicks(s, step.id);
-    const pick = point?.kind === 'track' && point.source_rank != null ? s.picks.byId[`${point.source_step_id}:${point.source_rank}`] : null;
+    const playingFallback = !point && s.player.state !== 'idle' && !s.player.current?.adhoc && s.player.current?.stepId === step.id
+      ? s.picks.byId[s.player.current.pickId] || null : null;
+    const pick = point?.kind === 'track' && point.source_rank != null
+      ? s.picks.byId[`${point.source_step_id}:${point.source_rank}`]
+      : playingFallback;
     const isOrigin = point?.is_origin;
-    const kind = !point ? 'STEP' : isOrigin ? 'ORIGIN' : pick ? 'TRACK' : point.kind === 'label' ? 'LABEL' : point.kind === 'person' ? 'PERSON' : 'ORIGIN';
+    const kind = isOrigin ? 'ORIGIN' : pick ? 'TRACK' : !point ? 'STEP' : point.kind === 'label' ? 'LABEL' : point.kind === 'person' ? 'PERSON' : 'ORIGIN';
     const related = Object.values(s.steps.byId).map(item => [item.id, item.number, item.header, item.hubs]);
     const next = JSON.stringify([step, point, pick, picks, picks.map(item => selectors.marks(s, item.id)),
       isOrigin && selectors.moveChoices(s, point, {sourceStepId: step.id}),

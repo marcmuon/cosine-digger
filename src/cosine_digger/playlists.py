@@ -28,12 +28,12 @@ from urllib.parse import urlparse
 from . import api, storage
 from . import seeds as _seeds
 from .api import Pick, _key, track_key
-from .client import CosineClient
+from .client import CosineClient, CosineHTTPError
 from .config import AppConfig, load_config
 from .fusion import RankedTrack, fuse_similar_tracks, ordered_map
 from .leads import _parse_via
 from .locks import LockTimeout, file_lock
-from .models import Track
+from .models import SimilarTracksData, Track
 from .profile import PLACEHOLDERS, Anchor, Profile, _feed_judgments, build_feed_profile
 from .taste import normalize_artist
 
@@ -548,13 +548,26 @@ class _CachedSimilarClient:
         self._client = client
         self._cache: dict[tuple, Any] = {}
         self._lock = threading.Lock()
+        self.missing_ids: set[str] = set()
 
     def similar(self, track_id: str, limit: int = 100, **filters):
         key = (track_id, limit, tuple(sorted(filters.items())))
         with self._lock:
             if key in self._cache:
                 return self._cache[key]
-        res = self._client.similar(track_id, limit=limit, **filters)
+        try:
+            res = self._client.similar(track_id, limit=limit, **filters)
+        except CosineHTTPError as exc:
+            if exc.status_code != 404:
+                raise
+            with self._lock:
+                self.missing_ids.add(track_id)
+                empty = SimilarTracksData(
+                    source_track=Track(id=track_id, name="", artist="", track=""),
+                    similar_tracks=[],
+                )
+                self._cache[key] = empty
+                return empty
         with self._lock:
             self._cache[key] = res
         return res
@@ -905,6 +918,10 @@ def plan_playlist(
         if len(relaxed_tracks) > len(tracks):
             similar, tracks, dropped = relaxed_similar, relaxed_tracks, relaxed_dropped
             warnings.append("Relaxed similarity floor to fill playlist")
+    if cached_client.missing_ids:
+        warnings.append(
+            f"Skipped {len(cached_client.missing_ids)} anchor(s) no longer on cosine.club"
+        )
     if len(tracks) < size:
         warnings.append(f"Only {len(tracks)} of {size} tracks after filtering; "
                         "keep a track or scan a music folder to widen the profile.")

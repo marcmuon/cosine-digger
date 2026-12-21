@@ -402,14 +402,16 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
     if (hydrated && persistTimer == null) persistTimer = clock.setTimeout(persist, Math.max(0, 1000 - (clock.now() - lastPersist)));
     listeners.forEach((listener) => listener(state));
   }
-  // While a step's selection is the track that was playing, the next track to
-  // play in that step takes it, so the inspector shows what plays. Selecting
-  // anything else stops it following (product-ux §5.1).
+  // While a step's selection is empty or on the track that was playing, the
+  // next track to play in that step takes it, so the inspector shows what
+  // plays. Selecting anything else stops it following (product-ux §5.1).
   function followPlayback(before, now) {
-    if (!before || !now || before.stepId !== now.stepId) return;
-    const was = `track:${before.trackKey}`, next = `track:${now.trackKey}`;
+    if (!now || !now.stepId || now.adhoc) return;
+    const next = `track:${now.trackKey}`;
     const viewing = state.ui.route.stepId === now.stepId;
-    if ((viewing ? state.ui.route.sel : state.ui.selectionByStep[now.stepId]) !== was || was === next) return;
+    const currentSel = viewing ? state.ui.route.sel : state.ui.selectionByStep[now.stepId];
+    const was = before && before.stepId === now.stepId ? `track:${before.trackKey}` : null;
+    if ((currentSel && currentSel !== was) || currentSel === next) return;
     commit((draft) => {
       draft.ui.selectionByStep[now.stepId] = next;
       if (viewing) { draft.ui.route.sel = next; draft.ui.lastDigRoute = copy(draft.ui.route); }

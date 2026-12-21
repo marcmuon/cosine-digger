@@ -294,6 +294,50 @@ async function buildShell({api = createApi(), clock = browserClock, store = crea
       finally { healthPending = false; }
     }, 5000);
     disposers.push(() => clock.clearInterval(healthTimer));
+    const resizer = mounts.rightResizer, mainEl = mounts.main;
+    if (resizer && mainEl) {
+      const STORAGE_KEY = 'cosine-digger:right-width';
+      try {
+        const saved = Number(window.localStorage?.getItem(STORAGE_KEY));
+        if (Number.isFinite(saved) && saved >= 280 && saved <= 720) {
+          mainEl.style.setProperty('--right-width', `${Math.round(saved)}px`);
+        }
+      } catch {}
+      let dragging = false, lastWidth = null;
+      const onMove = (event) => {
+        if (!dragging) return;
+        const rect = mainEl.getBoundingClientRect();
+        const maxW = Math.max(280, Math.min(720, Math.floor(rect.width * 0.58)));
+        const width = Math.max(280, Math.min(maxW, Math.round(rect.right - event.clientX)));
+        lastWidth = width;
+        mainEl.style.setProperty('--right-width', `${width}px`);
+      };
+      const endDrag = (event) => {
+        if (!dragging) return;
+        dragging = false;
+        resizer.classList.remove('is-dragging');
+        document.body.style.userSelect = '';
+        try { if (event?.pointerId != null) resizer.releasePointerCapture(event.pointerId); } catch {}
+        if (lastWidth != null) {
+          try { window.localStorage?.setItem(STORAGE_KEY, String(lastWidth)); } catch {}
+        }
+      };
+      listen(resizer, 'pointerdown', (event) => {
+        if (event.button !== 0) return;
+        dragging = true; lastWidth = null;
+        resizer.classList.add('is-dragging');
+        document.body.style.userSelect = 'none';
+        try { resizer.setPointerCapture(event.pointerId); } catch {}
+        onMove(event);
+      });
+      listen(resizer, 'pointermove', onMove);
+      listen(resizer, 'pointerup', endDrag);
+      listen(resizer, 'pointercancel', endDrag);
+      listen(resizer, 'dblclick', () => {
+        mainEl.style.removeProperty('--right-width');
+        try { window.localStorage?.removeItem(STORAGE_KEY); } catch {}
+      });
+    }
     device.dataset.shellState = 'ready';
     return Object.freeze({ctx, store, api, mounts, clock, registry,
       omittedModules: Object.freeze(omittedModules), destroy});

@@ -1469,3 +1469,26 @@ def test_preview_endpoint_and_large_plex_cap(tmp_path, monkeypatch):
         assert web.get("/api/settings").json()["audio"]["preview_fallback"] is False
         with patch.object(embeddings, "fetch_preview_url", side_effect=AssertionError("must not call")):
             assert web.get("/api/preview", params={"artist": "Passengers", "title": "Ito Okashi"}).json() == {"preview_url": None}
+
+
+def test_cached_similar_client_skips_404_anchors_but_raises_auth_errors():
+    from cosine_digger import playlists
+    from cosine_digger.client import CosineHTTPError
+
+    class _StubClient:
+        def similar(self, track_id: str, limit: int = 100, **filters):
+            if track_id == "dead-404":
+                raise CosineHTTPError(404, "Not Found", {"error": "TRACK_NOT_FOUND"})
+            if track_id == "bad-401":
+                raise CosineHTTPError(401, "Unauthorized", {"error": "BAD_KEY"})
+            raise AssertionError("unexpected")
+
+    cached = playlists._CachedSimilarClient(_StubClient())
+    res = cached.similar("dead-404", limit=50)
+    assert res.similar_tracks == []
+    assert "dead-404" in cached.missing_ids
+    # Cached on repeat call
+    assert cached.similar("dead-404", limit=50).similar_tracks == []
+    with pytest.raises(CosineHTTPError) as exc:
+        cached.similar("bad-401", limit=50)
+    assert exc.value.status_code == 401
