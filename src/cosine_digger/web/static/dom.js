@@ -7,6 +7,7 @@ export const strings = Object.freeze({
   "S-LCD-FROM": "from step {n}: {sentence with a lowercase first letter}",
   "S-LCD-FROM-DIG": "from {dig name}, step {n}: {sentence with a lowercase first letter}",
   "S-LCD-REFUSED": "Can't play here: the owner turned off embedding. Skipping in {s} s",
+  "S-LCD-PREVIEW": "30s preview (YouTube blocked embed).",
   "S-LCD-UNAVAIL": "Can't play here: this video isn't available. Skipping in {s} s",
   "S-LCD-NOVIDEO": "No video for this track. Skipping in {s} s",
   "S-LCD-OFFLINE": "The player can't reach YouTube. Track links still work.",

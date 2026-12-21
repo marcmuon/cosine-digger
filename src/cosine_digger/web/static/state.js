@@ -1528,7 +1528,14 @@ export function createStore({api, storage = globalThis.localStorage, sessionStor
           case 'playing':
             draft.player.state = 'playing'; draft.player.phase = 'cued'; draft.player.gesture = true;
             lastPlayingAt = clock.now(); break;
-          case 'paused': case 'cued': draft.player.state = 'paused'; draft.player.phase = 'cued'; lastPlayingAt = null; break;
+          case 'preview':
+            draft.player.state = 'playing'; draft.player.phase = 'preview'; draft.player.gesture = true;
+            lastPlayingAt = clock.now(); clock.clearTimeout(refusalTimer); break;
+          case 'paused':
+            draft.player.state = 'paused';
+            draft.player.phase = draft.player.phase === 'preview' ? 'preview' : 'cued';
+            lastPlayingAt = null; break;
+          case 'cued': draft.player.state = 'paused'; draft.player.phase = 'cued'; lastPlayingAt = null; break;
           case 'buffering': draft.player.state = 'loading'; draft.player.phase = 'buffering'; lastPlayingAt = null; break;
           case 'ended': advance(draft); break;
           case 'offline': draft.player.state = 'offline'; lastPlayingAt = null; break;

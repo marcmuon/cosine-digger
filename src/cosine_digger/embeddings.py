@@ -851,7 +851,7 @@ _ENCODER_REGISTRY: dict[str, Callable[..., AudioEncoder]] = {
 }
 _ENCODER_CACHE: dict[str, AudioEncoder] = {}
 _ENCODER_LOCK = threading.Lock()
-MAX_PLEX_AUDIO_BYTES = 200 * 1024 * 1024
+MAX_PLEX_AUDIO_BYTES = 512 * 1024 * 1024
 _PLEX_RATING_KEY_RE = re.compile(r"^[0-9]+$")
 
 
@@ -971,7 +971,7 @@ def fetch_plex_audio_bytes(
             f"{base}{part_key}",
             headers={"X-Plex-Token": token},
             follow_redirects=False,
-            timeout=60.0,
+            timeout=120.0,
         ) as stream_resp:
             if stream_resp.status_code != 200:
                 return None

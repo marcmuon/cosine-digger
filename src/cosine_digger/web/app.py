@@ -623,7 +623,7 @@ def create_app(
         result["data"] = {"home": str(config.home), "db": str(Path(config.db_path).expanduser().resolve())}
         from .. import embeddings as _emb
 
-        result["audio"] = _emb.audio_rerank_status(config.db_path)
+        result["audio"] = {**_emb.audio_rerank_status(config.db_path), "preview_fallback": fixtures is None}
         result["plex"] = {"url_set": bool(config.plex_url), "token_set": bool(config.plex_token)}
         result["has_digs"] = _has_digs()
         return result
@@ -953,6 +953,49 @@ def create_app(
             "state": state,
             "settings": _settings_view(config, verdicts, taken),
         }
+
+    _PREVIEW_ALLOWED_HOSTS = ("dzcdn.net", "mzstatic.com", "apple.com", "scdn.co")
+    preview_cache: dict[tuple[str, str], str | None] = {}
+    preview_lock = threading.Lock()
+
+    def _safe_preview_url(url: str | None) -> str | None:
+        raw = (url or "").strip()
+        if not raw or any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
+            return None
+        from urllib.parse import urlsplit
+
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or not host:
+            return None
+        if not any(host == dom or host.endswith("." + dom) for dom in _PREVIEW_ALLOWED_HOSTS):
+            return None
+        return raw
+
+    @app.get("/api/preview")
+    def preview(artist: str = "", title: str = ""):
+        clean_artist = artist.strip()
+        clean_title = title.strip()
+        if (not clean_artist and not clean_title) or len(clean_artist) > 300 or len(clean_title) > 300:
+            return {"preview_url": None}
+        if fixtures is not None:
+            return {"preview_url": None}
+        key = (clean_artist.lower(), clean_title.lower())
+        with preview_lock:
+            if key in preview_cache:
+                return {"preview_url": preview_cache[key]}
+        from .. import embeddings as _emb
+
+        try:
+            resolved = _emb.fetch_preview_url(clean_artist, clean_title)
+        except Exception:
+            resolved = None
+        safe_url = _safe_preview_url(resolved)
+        with preview_lock:
+            if len(preview_cache) >= 256:
+                preview_cache.pop(next(iter(preview_cache)))
+            preview_cache[key] = safe_url
+        return {"preview_url": safe_url}
 
     @app.post("/api/library/scan")
     def scan(body: Scan):

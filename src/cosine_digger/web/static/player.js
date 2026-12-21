@@ -18,10 +18,19 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
   const noteText = h('span'), noteActions = h('span', {className: 'player-note-actions'});
   note.replaceChildren(noteText, noteActions);
   let yt = null, ready = false, destroyed = false, scriptFailed = false;
+  let previewAudio = null, previewGen = -1;
   let handledIntent = null, loadedGeneration = -1, callbackGeneration = -1;
   let gestureTimer = null, loadTimer = null, refusalGeneration = -1, refusalAt = 0;
   let errorGeneration = -1, noteKey = null, spectrumKey = null;
   const removers = [];
+
+  function stopPreview() {
+    if (!previewAudio) { previewGen = -1; return; }
+    const audio = previewAudio;
+    previewAudio = null; previewGen = -1;
+    audio.onended = null; audio.onerror = null; audio.onloadedmetadata = null;
+    try { audio.pause(); audio.removeAttribute('src'); audio.load(); } catch {}
+  }
 
   function listen(target, type, handler) {
     target.addEventListener(type, handler);
@@ -32,6 +41,12 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     gestureTimer = loadTimer = null;
   }
   function reading() {
+    if (previewAudio && previewGen === store.getState().player.generation) {
+      return {
+        position: previewAudio.currentTime || 0,
+        duration: Number.isFinite(previewAudio.duration) && previewAudio.duration > 0 ? previewAudio.duration : 30,
+      };
+    }
     return {position: yt?.getCurrentTime?.() || 0, duration: yt?.getDuration?.() || 0};
   }
   function send(generation, type, extra = {}) {
@@ -63,12 +78,57 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
       send(generation, type, position);
     });
   }
+  async function tryPreviewFallback(generation, code, pick) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 3000) : null;
+    try {
+      const qs = new URLSearchParams({artist: pick.artist || '', title: pick.title || ''});
+      const resp = await fetch(`/api/preview?${qs.toString()}`, ctrl ? {signal: ctrl.signal} : undefined);
+      if (!resp.ok) { if (matches(generation)) send(generation, 'error', {code}); return; }
+      const data = await resp.json();
+      const url = typeof data?.preview_url === 'string' && data.preview_url.startsWith('https://') ? data.preview_url : null;
+      if (!matches(generation)) return;
+      if (!url) { send(generation, 'error', {code}); return; }
+      stopPreview();
+      const audio = new Audio(url);
+      previewAudio = audio; previewGen = generation;
+      audio.onended = () => {
+        if (previewGen === generation && matches(generation)) {
+          const finalDur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 30;
+          stopPreview();
+          send(generation, 'ended', {position: finalDur, duration: finalDur});
+        }
+      };
+      audio.onerror = () => {
+        if (previewGen === generation && matches(generation)) {
+          stopPreview();
+          send(generation, 'error', {code});
+        }
+      };
+      await audio.play();
+      if (previewGen === generation && matches(generation)) send(generation, 'preview', reading());
+      else stopPreview();
+    } catch {
+      if (previewGen === generation) stopPreview();
+      if (matches(generation)) send(generation, 'error', {code});
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   function failed(event) {
     const generation = callbackGeneration, code = Number(event.data);
     queueMicrotask(() => {
-      if (!matches(generation) || errorGeneration === generation || !store.getState().player.gesture) return;
+      const s = store.getState();
+      if (!matches(generation) || errorGeneration === generation || !s.player.gesture) return;
       errorGeneration = generation;
       clearLoadTimers();
+      if ([101, 150].includes(code) && s.ui.settings?.audio?.preview_fallback) {
+        const pick = selectors.playingPick(s);
+        if (pick && (pick.artist || pick.title)) {
+          tryPreviewFallback(generation, code, pick);
+          return;
+        }
+      }
       send(generation, 'error', {code});
     });
   }
@@ -103,7 +163,26 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     const p = store.getState().player;
     if (intent.generation !== p.generation) return;
     if (['load', 'cue', 'stop'].includes(intent.type)) {
-      clearLoadTimers(); callbackGeneration = intent.generation; errorGeneration = -1;
+      stopPreview(); clearLoadTimers(); callbackGeneration = intent.generation; errorGeneration = -1;
+    }
+    if (previewAudio && previewGen === p.generation) {
+      if (intent.type === 'pause') {
+        clearLoadTimers(); previewAudio.pause(); send(p.generation, 'paused', reading()); return;
+      }
+      if (intent.type === 'play') {
+        clearLoadTimers();
+        previewAudio.play().then(
+          () => { if (previewGen === p.generation && matches(p.generation)) send(p.generation, 'preview', reading()); },
+          () => { if (previewGen === p.generation && matches(p.generation)) send(p.generation, 'gesture', reading()); },
+        );
+        return;
+      }
+      if (intent.type === 'seek') {
+        const dur = Number.isFinite(previewAudio.duration) && previewAudio.duration > 0 ? previewAudio.duration : 30;
+        previewAudio.currentTime = Math.min(dur, Math.max(0, intent.position));
+        send(p.generation, 'time', reading());
+        return;
+      }
     }
     if (intent.type === 'stop') { if (ready) yt.stopVideo(); return; }
     if (!p.current?.videoId) { if (ready) yt.stopVideo(); return; }
@@ -232,6 +311,7 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     } else {
       refusalGeneration = -1;
       if (p.state === 'offline') id = 'S-LCD-OFFLINE';
+      else if (p.phase === 'preview' && ['playing', 'paused'].includes(p.state)) id = 'S-LCD-PREVIEW';
       else if (p.phase === 'gesture') id = 'S-LCD-GESTURE';
       else if (p.phase === 'waiting' && !p.queue?.adhoc && !selectors.isPicksComplete(s, p.queue.stepId)) {
         id = 'S-LCD-WAITING'; params.n = s.steps.byId[p.queue.stepId]?.number;
@@ -243,11 +323,11 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     noteText.textContent = id ? text(id, params) : '';
     note.dataset.stringId = id || '';
     note.classList.toggle('player-note-warning', ['refused', 'offline'].includes(p.state));
-    const key = JSON.stringify([id, p.generation, p.queue.stepId, s.steps.byId[p.queue.stepId]?.hubs,
+    const key = JSON.stringify([id, p.generation, p.phase, p.queue.stepId, s.steps.byId[p.queue.stepId]?.hubs,
       s.ui.settings?.discogs_token?.set, s.ui.settings?.youtube?.target]);
     if (key !== noteKey) {
       noteKey = key;
-      if (['refused', 'offline'].includes(p.state) && pick) {
+      if ((['refused', 'offline'].includes(p.state) || id === 'S-LCD-PREVIEW') && pick) {
         const yt = youtubeTarget(s.ui.settings);
         const href = safeUrl(p.current.videoId ? yt.watchUrl(p.current.videoId) : yt.searchUrl(name));
         actions = [h('a', {className: 'btn btn--small btn--yt', href, target: '_blank', rel: 'noopener'},
@@ -312,8 +392,9 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     const p = store.getState().player;
     if (!document.hidden || !p.current || p.state === 'idle' || p.state === 'refused') return;
     clearLoadTimers();
-    if (ready) yt.pauseVideo();
-    send(p.generation, 'paused', ready ? reading() : {});
+    if (previewAudio && previewGen === p.generation) previewAudio.pause();
+    else if (ready) yt.pauseVideo();
+    send(p.generation, 'paused', (ready || previewAudio) ? reading() : {});
   });
   const unsubscribe = store.subscribe(render);
   render(store.getState());
@@ -328,7 +409,7 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
 
   return {destroy() {
     if (destroyed) return;
-    destroyed = true; unsubscribe(); clearLoadTimers(); clock.clearInterval(ticker);
+    destroyed = true; stopPreview(); unsubscribe(); clearLoadTimers(); clock.clearInterval(ticker);
     removers.forEach((remove) => remove());
     if (window.onYouTubeIframeAPIReady === apiReady) window.onYouTubeIframeAPIReady = previousReady;
     script?.remove(); yt?.destroy();

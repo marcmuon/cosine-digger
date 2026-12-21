@@ -1437,3 +1437,35 @@ def test_collab_artist_splitting_and_label_pressing_dedup():
         assert len(release_fetches) == 2
     finally:
         dg.close()
+
+
+def test_preview_endpoint_and_large_plex_cap(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    from cosine_digger import config
+    from cosine_digger.web.app import create_app
+
+    assert embeddings.MAX_PLEX_AUDIO_BYTES >= 512 * 1024 * 1024
+
+    cfg = config.load_config({"HOME": str(tmp_path), "COSINE_DIGGER_DB": str(tmp_path / "p.db")})
+    app = create_app(cfg, scheduler=False)
+    with TestClient(app, base_url="http://127.0.0.1") as web:
+        assert web.get("/api/settings").json()["audio"]["preview_fallback"] is True
+        with patch.object(embeddings, "fetch_preview_url", return_value="https://cdns-preview-a.dzcdn.net/stream/c-123.mp3"):
+            r = web.get("/api/preview", params={"artist": "Passengers", "title": "Ito Okashi"})
+            assert r.status_code == 200
+            assert r.json() == {"preview_url": "https://cdns-preview-a.dzcdn.net/stream/c-123.mp3"}
+        # Rejects non-https and untrusted hosts
+        with patch.object(embeddings, "fetch_preview_url", return_value="https://evil.example/a.mp3"):
+            assert web.get("/api/preview", params={"artist": "Bad", "title": "Host"}).json() == {"preview_url": None}
+        with patch.object(embeddings, "fetch_preview_url", return_value="http://cdns-preview-a.dzcdn.net/a.mp3"):
+            assert web.get("/api/preview", params={"artist": "Bad", "title": "Scheme"}).json() == {"preview_url": None}
+
+    # In fixture/test mode, preview_fallback is False and /api/preview never calls external resolver
+    monkeypatch.setenv("COSINE_DIGGER_TEST_MODE", "1")
+    monkeypatch.setenv("COSINE_DIGGER_FIXTURE", "slice-v1")
+    app_fix = create_app(cfg, scheduler=False)
+    with TestClient(app_fix, base_url="http://127.0.0.1") as web:
+        assert web.get("/api/settings").json()["audio"]["preview_fallback"] is False
+        with patch.object(embeddings, "fetch_preview_url", side_effect=AssertionError("must not call")):
+            assert web.get("/api/preview", params={"artist": "Passengers", "title": "Ito Okashi"}).json() == {"preview_url": None}
