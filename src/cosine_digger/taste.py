@@ -322,21 +322,16 @@ def incremental_scan(
     db_path: str | Path,
     read_tags: bool = True,
     on_progress: callable | None = None,
+    *,
+    cancelled=None,
+    added_ids_out: list[int] | None = None,
+    batch_size: int = 50,
 ) -> tuple[int, int]:
     """Scan a music directory and add only new files to the taste DB.
 
-    Walks the directory (fast — just readdir), checks each path against the DB,
-    and only reads tags for files not already present. Recomputes taste signals
-    at the end.
-
-    Args:
-        music_dir: Path to the music directory (read-only).
-        db_path: Path to the SQLite taste database (created if missing).
-        read_tags: If True, use mutagen to read embedded tags.
-        on_progress: Optional callback(new_count) called after each new file.
-
-    Returns:
-        (new_count, total_count) — files added this run and total in DB.
+    Reads tags outside write transactions, writes short batches with
+    ``ON CONFLICT(path) DO NOTHING`` (preserving existing track IDs and
+    verified metadata across overlapping scans), and honors ``cancelled``.
     """
     music_dir = Path(music_dir).resolve()
     db_path = Path(db_path)
@@ -345,14 +340,54 @@ def incremental_scan(
     try:
         _migrate_schema(conn)
 
-        # Load known paths into a set — this is fast even for large libraries
         known_paths = {
             row[0] for row in conn.execute("SELECT path FROM tracks").fetchall()
         }
 
         new_count = 0
+        pending: list[ManifestEntry] = []
+
+        def _flush_pending() -> None:
+            nonlocal new_count
+            if not pending:
+                return
+            if cancelled is not None and cancelled():
+                pending.clear()
+                return
+            with conn:
+                for entry in pending:
+                    cur = conn.execute(
+                        """INSERT INTO tracks
+                           (path, filename, folder, size_bytes, mtime,
+                            artist, album, title, track_no, label, year, genre,
+                            duration_s, bitrate, source, title_source)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(path) DO NOTHING""",
+                        (
+                            entry.path, entry.filename, entry.folder,
+                            entry.size_bytes, entry.mtime,
+                            entry.artist, entry.album, entry.title,
+                            entry.track_no, entry.label, entry.year,
+                            entry.genre, entry.duration_s, entry.bitrate,
+                            entry.source, entry.title_source,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        new_count += 1
+                        if added_ids_out is not None and cur.lastrowid is not None:
+                            added_ids_out.append(int(cur.lastrowid))
+                        if on_progress:
+                            on_progress(new_count)
+            pending.clear()
+
+        stop_walk = False
         for root, _dirs, files in os.walk(music_dir):
+            if cancelled is not None and cancelled():
+                break
             for fname in sorted(files):
+                if cancelled is not None and cancelled():
+                    stop_walk = True
+                    break
                 filepath = Path(root) / fname
                 if filepath.suffix.lower() not in AUDIO_EXTENSIONS:
                     continue
@@ -360,40 +395,31 @@ def incremental_scan(
                 path_str = str(filepath)
                 if path_str in known_paths:
                     continue
+                known_paths.add(path_str)
 
                 try:
                     entry = _parse_from_filename(filepath)
+                    if read_tags:
+                        entry = _enrich_from_id3(entry)
                 except OSError:
-                    # A dangling link, or a file removed since the walk listed it:
-                    # one unreadable entry must not abort the scan of everything else.
                     continue
-                if read_tags:
-                    entry = _enrich_from_id3(entry)
 
-                conn.execute(
-                    """INSERT OR REPLACE INTO tracks
-                       (path, filename, folder, size_bytes, mtime,
-                        artist, album, title, track_no, label, year, genre,
-                        duration_s, bitrate, source, title_source)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        entry.path, entry.filename, entry.folder,
-                        entry.size_bytes, entry.mtime,
-                        entry.artist, entry.album, entry.title,
-                        entry.track_no, entry.label, entry.year,
-                        entry.genre, entry.duration_s, entry.bitrate,
-                        entry.source, entry.title_source,
-                    ),
-                )
-                new_count += 1
-                if on_progress:
-                    on_progress(new_count)
+                pending.append(entry)
+                if len(pending) >= max(1, batch_size):
+                    _flush_pending()
+            if stop_walk:
+                break
 
-        if new_count > 0:
-            _compute_signals(conn)
-            conn.commit()
+        _flush_pending()
 
         total = conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+        if new_count > 0 or (
+            total > 0
+            and conn.execute("SELECT 1 FROM taste_signals LIMIT 1").fetchone() is None
+        ):
+            with conn:
+                _compute_signals(conn)
+
         return new_count, total
     finally:
         conn.close()

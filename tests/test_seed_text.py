@@ -120,6 +120,16 @@ def test_cli_resolve_seed_label_fallback_and_placeholders(monkeypatch):
             {"id": 1, "artist": "Label Artist 1", "title": "Release 1", "year": 2026},
             {"id": 2, "artist": "Label Artist 2", "title": "Release 2", "year": 2025},
         ], "pagination": {"pages": 1}},
+        "/releases/1": {
+            "id": 1, "title": "Release 1",
+            "artists": [{"name": "Label Artist 1"}],
+            "tracklist": [{"position": "A1", "title": "Cut One"}],
+        },
+        "/releases/2": {
+            "id": 2, "title": "Release 2",
+            "artists": [{"name": "Label Artist 2"}],
+            "tracklist": [{"position": "A1", "title": "Cut Two"}],
+        },
     })
     try:
         notes = []
@@ -174,3 +184,44 @@ def test_cli_resolve_seed_matches_collab_alias_without_loosening_bare_artist():
     # Bare artist still stays strict ("Ulla" must not match "Ulla Straus").
     bare_client = Cosine([track("u1", "Ulla Straus", "Dumb Rain")])
     assert seeds.resolve_seed("Ulla", bare_client) == []
+
+
+def test_cli_label_fallback_rejects_substring_artist_air_supply(monkeypatch):
+    import httpx
+
+    from cosine_digger import discogs, seeds
+
+    monkeypatch.setattr(discogs, "pace", lambda *args: None)
+
+    class SearchMapCosine:
+        def search(self, query, limit=20):
+            if query == "Air Moon Safari":
+                return [track("bad", "Air Supply", "Unrelated")]
+            return []
+
+        def lookup(self, url):
+            return []
+
+    responses = {
+        "/releases/201": {
+            "id": 201, "title": "Lost",
+            "artists": [{"name": "Ghost"}],
+            "labels": [{"id": 99, "name": "Source"}],
+        },
+        "/labels/99/releases": {
+            "releases": [{"id": 5, "artist": "Air", "title": "Moon Safari", "year": 1998}],
+            "pagination": {"pages": 1},
+        },
+    }
+    dg = httpx.Client(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, json=responses[req.url.path]) if req.url.path in responses else httpx.Response(404, json={})
+    ))
+    try:
+        resolved = seeds.resolve_seed(
+            "Ghost - Lost", SearchMapCosine(),
+            find_release=lambda a, b: "https://www.discogs.com/release/201",
+            discogs_client=dg,
+        )
+        assert resolved == []
+    finally:
+        dg.close()

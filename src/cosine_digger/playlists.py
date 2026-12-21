@@ -1250,6 +1250,13 @@ def make_runner(cfg: AppConfig, **deps) -> Callable[[str, datetime], str]:
     playlist was not written, so the job stays due."""
 
     def run(job: str, scheduled_for: datetime) -> str:
+        if job == "daily" and cfg.music_dir and cfg.music_dir.is_dir():
+            try:
+                from .taste import incremental_scan
+
+                incremental_scan(cfg.music_dir, cfg.db_path, read_tags=True)
+            except Exception:
+                pass
         return run_outcome(run_playlist(job, cfg=cfg, **deps))
 
     return run

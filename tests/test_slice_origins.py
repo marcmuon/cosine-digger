@@ -1606,6 +1606,10 @@ def test_layer1_rejects_solo_prefix_generic_title_and_remixes():
     assert not seeds.track_recording_matches("Ulla & Ultrafog", "Intro", "Ulla Straus & Ultrafog", "Intro")
     assert not seeds.track_recording_matches("Ulla & Ultrafog", "Dumb Rain", "Ulla Straus & Ultrafog", "Dumb Rain (Remix)")
     assert not seeds.track_recording_matches("Alpha & Beta", "Cut", "Alpha & Gamma", "Cut")
+    # Astra counterexamples: generic title swap, conflicting feat., and version/remix inside feat. parens
+    assert not seeds.track_recording_matches("A & B", "Intro", "B & A", "Intro")
+    assert not seeds.track_recording_matches("A feat. X", "Song", "A feat. Y", "Song")
+    assert not seeds.track_recording_matches("A", "Song", "A", "Song (feat. X Remix)")
 
 
 def test_layer2_discogs_anv_resolves_solo_alias_exact_from_existing_hits(harness):
@@ -1645,9 +1649,9 @@ def test_layer2_discogs_anv_resolves_solo_alias_exact_from_existing_hits(harness
     assert res.notes == []
     # Never walked the label catalog because canonical exact match succeeded.
     assert not any(path.startswith("/labels/") for _, path, _ in p.calls)
-    # Matched directly out of Step 1's exact_hits without re-searching cosine.club.
+    # Matched directly out of Step 1's exact_hits without even needing a same-artist search on cosine.club.
     cosine_queries = [params["q"] for provider, path, params in p.calls if provider == "cosine" and path == "/search"]
-    assert cosine_queries == ["Ulla - I Think My Tears Have Become Good", "Ulla"]
+    assert cosine_queries == ["Ulla - I Think My Tears Have Become Good"]
 
 
 def test_layer2_discogs_anv_handles_unrelated_alias_exact_and_canonical_artist_swap(harness):
@@ -1716,3 +1720,448 @@ def test_api_search_links_library_row_to_cosine_hit_via_layer1(slice_app):
     assert lib_item["indexed"] is True
     assert lib_item["cosine_id"] == "5461081"
     assert lib_item["video_id"] == "rKxiEA0AGwk"
+
+
+# ---------------------------------------------------------------------------
+# Approach A: Acoustic Rosetta Stone — proxy precedence, weighted fusion & hop-2
+# ---------------------------------------------------------------------------
+
+
+def test_stage_b_artist_fallback_precedes_acoustic_and_registers_hop2_rerank(harness):
+    from cosine_digger import embeddings
+
+    p = harness.providers
+    # Same artist DOES have indexed tracks on cosine.club -> Stage B must win over acoustic proxies.
+    p.searches["Rare Artist"] = [track("artist-old-1", "Rare Artist", "Old Indexed Track")]
+    lookup_called = False
+
+    def _lookup(lid: int):
+        nonlocal lookup_called
+        lookup_called = True
+        return embeddings.ProxySearchResult(
+            proxies=[
+                embeddings.ProxyMatch(
+                    cosine_id="proxy-1", artist="Gas", title="Pop 4", video_id="vid-p1",
+                    entity_kind="landmark", entity_id="proxy-1", raw_sim=0.91, csls_score=0.52,
+                )
+            ],
+            pool_tracks=1200, pool_artists=600, pool_too_small=False,
+        )
+
+    origin = Point(
+        point_id="library:77", kind="track", name="Rare Artist - Unindexed Gem",
+        artist="Rare Artist", title="Unindexed Gem", library_id=77, indexed=False,
+    )
+    res = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=None,
+        acoustic_proxy_lookup=_lookup,
+    )
+    assert res.origins[0].resolution == "substituted"
+    assert [t.id for t in res.resolved_tracks] == ["artist-old-1"]
+    assert [note["code"] for note in res.notes] == ["S-N-SWAP-FILE"]
+    assert lookup_called is False
+    # Registered in acoustic_origins (with proxy_sim=None) so hop-2 audio re-ranking runs on Stage B candidates.
+    assert res.acoustic_origins["library:77"]["library_id"] == 77
+    assert res.acoustic_origins["library:77"]["proxy_sim"] is None
+    assert res.acoustic_origins["library:77"]["strategy"] == "artist"
+
+
+def test_acoustic_proxies_fire_when_stage_b_finds_nothing_and_emit_swap_note(harness):
+    from cosine_digger import embeddings
+
+    proxy_1 = embeddings.ProxyMatch(
+        cosine_id="proxy-1", artist="Gas", title="Pop 4", video_id="vid-p1",
+        entity_kind="landmark", entity_id="proxy-1", raw_sim=0.91, csls_score=0.52,
+    )
+    proxy_2 = embeddings.ProxyMatch(
+        cosine_id="proxy-2", artist="Wolfgang Voigt", title="Zauberberg 1", video_id="vid-p2",
+        entity_kind="landmark", entity_id="proxy-2", raw_sim=0.84, csls_score=0.45,
+    )
+    proxy_result = embeddings.ProxySearchResult(
+        proxies=[proxy_1, proxy_2], pool_tracks=1200, pool_artists=600, pool_too_small=False,
+    )
+
+    origin = Point(
+        point_id="library:78", kind="track", name="Unknown Artist - Unindexed Gem",
+        artist="Unknown Artist", title="Unindexed Gem", library_id=78, indexed=False,
+    )
+    res = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=None,
+        acoustic_proxy_lookup=lambda lid: proxy_result if lid == 78 else None,
+    )
+    assert res.origins[0].resolution == "substituted"
+    assert [t.id for t in res.resolved_tracks] == ["proxy-1", "proxy-2"]
+    assert res.seed_priors == {"proxy-1": 0.91, "proxy-2": 0.84}
+    assert res.acoustic_origins["library:78"]["proxy_sim"] == 0.91
+    assert [note["code"] for note in res.notes] == ["S-N-SWAP-ACOUSTIC"]
+    assert res.notes[0]["message"] == (
+        "Your file 'Unknown Artist - Unindexed Gem' isn't on cosine.club. "
+        "Acoustically closest to Gas - Pop 4, Wolfgang Voigt - Zauberberg 1 — digging from those."
+    )
+
+
+def test_acoustic_pool_too_small_returns_missing_when_stage_b_also_empty(harness):
+    from cosine_digger import embeddings
+
+    too_small = embeddings.ProxySearchResult(
+        proxies=[], pool_tracks=12, pool_artists=10, pool_too_small=True, warnings=["pool_too_small"],
+    )
+    origin = Point(
+        point_id="library:88", kind="track", name="Absent Artist - Missing Cut",
+        artist="Absent Artist", title="Missing Cut", library_id=88, indexed=False,
+    )
+    res = seeds.resolve_move_origins(
+        [origin], "seed", client=harness.cosine, discogs_client=None,
+        acoustic_proxy_lookup=lambda lid: too_small,
+    )
+    assert res.origins[0].resolution == "missing"
+    assert res.resolved_tracks == []
+
+
+def test_fuse_move_tracks_applies_seed_priors_while_preserving_single_origin_grouping(harness):
+    p = harness.providers
+    p.sources["p-strong"] = track("p-strong", "Strong Proxy", "S")
+    p.neighbors["p-strong"] = [track("cand-strong", "Artist S", "From Strong", score=0.90)]
+    p.sources["p-weak"] = track("p-weak", "Weak Proxy", "W")
+    p.neighbors["p-weak"] = [track("cand-weak", "Artist W", "From Weak", score=0.90)]
+    candidates = fuse_move_tracks(
+        ["p-weak", "p-strong"],
+        harness.cosine,
+        seed_to_origin={"p-weak": "library:1", "p-strong": "library:1"},
+        origin_order=["library:1"],
+        seed_priors={"p-weak": 0.72, "p-strong": 0.95},
+    )
+    # Single-origin grouping intact (match_count == 1), but higher-prior proxy's neighbor ranks #1!
+    assert [c.ranked.track.id for c in candidates] == ["cand-strong", "cand-weak"]
+    assert all(c.ranked.match_count == 1 for c in candidates)
+
+
+def test_run_move_with_acoustic_proxies_and_hop2_rerank_records_direct_sim_and_drift(harness):
+    from cosine_digger import embeddings
+    from cosine_digger.playlists import Exclusions
+
+    p = harness.providers
+    p.sources["proxy-1"] = track("proxy-1", "Gas", "Pop 4")
+    p.neighbors["proxy-1"] = [
+        track("drift-pick", "Drift Artist", "Drifted", score=0.95),
+        track("true-pick", "True Artist", "Direct Match", score=0.82),
+    ]
+
+    proxy_res = embeddings.ProxySearchResult(
+        proxies=[embeddings.ProxyMatch("proxy-1", "Gas", "Pop 4", None, "landmark", "proxy-1", 0.89, 0.55)],
+        pool_tracks=1500, pool_artists=700, pool_too_small=False,
+    )
+    seed_vec = [1.0, 0.0, 0.0, 0.0]
+    cand_vecs = {
+        "drift-pick": [0.20, 0.98, 0.0, 0.0],
+        "true-pick": [0.95, 0.31, 0.0, 0.0],
+    }
+
+    def rerank(resolution, candidates):
+        return embeddings.rerank_candidates_by_seed_audio(
+            candidates,
+            {"library:55": seed_vec},
+            cand_vecs,
+            proxy_sims_by_origin={"library:55": 0.89},
+        )
+
+    origin = Point(
+        point_id="library:55", kind="track", name="Unindexed Artist - Secret Cut",
+        artist="Unindexed Artist", title="Secret Cut", library_id=55, indexed=False,
+    )
+    events = list(api.run_move(
+        [origin], "seed", False, client=harness.cosine, discogs_client=None,
+        exclusions=Exclusions(),
+        acoustic_proxy_lookup=lambda lid: proxy_res if lid == 55 else None,
+        acoustic_rerank=rerank,
+    ))
+    notes = {ev.data["code"]: ev.data for ev in events if ev.event == "note"}
+    picks = [ev.data for ev in events if ev.event == "pick"]
+    assert "S-N-SWAP-ACOUSTIC" in notes
+    assert "S-N-ACOUSTIC-DRIFT" in notes  # mean direct sim ~= (0.95+0.20)/2 = 0.575 < 0.65
+    assert [pk["cosine_id"] for pk in picks] == ["true-pick", "drift-pick"]
+    assert picks[0]["route"]["proxy_sim"] == 0.89
+    assert picks[0]["route"]["direct_audio_sim"] > 0.90
+    assert picks[1]["route"]["direct_audio_sim"] < 0.25
+
+
+def test_discogs_anv_exact_wins_before_acoustic_proxy_and_label_only_never_matches_exact(harness):
+    from cosine_digger import embeddings
+
+    p = harness.providers
+    canonical = track("ulla-exact", "Ulla Straus", "Tears")
+    p.searches["Ulla - Tears"] = [canonical]
+    p.discogs["/releases/601"] = {
+        "id": 601,
+        "title": "Wall EP",
+        "artists": [{"id": 60, "name": "Ulla Straus", "anv": "Ulla"}],
+        "labels": [{"id": 61, "name": "Experimedia"}],
+        "tracklist": [{"position": "A1", "title": "Tears"}],
+    }
+    # Release with NO artist/ANV match on same label L must NOT corroborate Other Act as exact!
+    p.discogs["/releases/602"] = {
+        "id": 602,
+        "title": "Other EP",
+        "artists": [{"id": 99, "name": "Other Act"}],
+        "labels": [{"id": 61, "name": "Experimedia"}],
+        "tracklist": [{"position": "A1", "title": "Tears"}],
+    }
+    with closing(storage.connect(harness.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (1,?,?,?,?,?,0)",
+            ("tears.flac", "Ulla", "Wall EP", "Tears", "Experimedia"),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Ulla", "Wall EP", "601", "Experimedia", "61"),
+        )
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified) VALUES (2,?,?,?,?,?,0)",
+            ("other.flac", "Ulla", "Other EP", "Tears", "Experimedia"),
+        )
+        conn.execute(
+            "INSERT INTO discogs_cache(artist,album,discogs_release_id,discogs_label,discogs_label_id) "
+            "VALUES (?,?,?,?,?)",
+            ("Ulla", "Other EP", "602", "Experimedia", "61"),
+        )
+
+    proxy_res = embeddings.ProxySearchResult(
+        proxies=[embeddings.ProxyMatch("p1", "Gas", "Pop 4", None, "landmark", "p1", 0.90, 0.50)],
+        pool_tracks=1200, pool_artists=600, pool_too_small=False,
+    )
+    meta = _db_library_meta(harness.db_path)
+
+    # 1. Cached ANV release resolves exact BEFORE acoustic proxy substitution!
+    o1 = Point(point_id="library:1", kind="track", name="Ulla - Tears", artist="Ulla", title="Tears", library_id=1)
+    r1 = seeds.resolve_move_origins(
+        [o1], "seed", client=harness.cosine, discogs_client=harness.discogs,
+        library_meta=meta, acoustic_proxy_lookup=lambda lid: proxy_res,
+    )
+    assert r1.origins[0].resolution == "exact"
+    assert [t.id for t in r1.resolved_tracks] == ["ulla-exact"]
+
+    # 2. Label-only release with Other Act (no ANV) does NOT resolve Other Act as exact.
+    assert seeds._canonical_release_matches(p.discogs["/releases/602"], "Ulla", "Tears") == []
+
+
+def test_exact_seed_keeps_ownership_over_acoustic_proxy_and_shared_sole_proxy_triggers_collapse(harness):
+    from cosine_digger import embeddings
+
+    p = harness.providers
+    p.sources["shared-1"] = track("shared-1", "Gas", "Pop 4")
+    p.searches["Gas - Pop 4"] = [track("shared-1", "Gas", "Pop 4")]
+
+    proxy_res = embeddings.ProxySearchResult(
+        proxies=[embeddings.ProxyMatch("shared-1", "Gas", "Pop 4", None, "landmark", "shared-1", 0.90, 0.50)],
+        pool_tracks=1200, pool_artists=600, pool_too_small=False,
+    )
+
+    # 1. Acoustic origin listed BEFORE explicit exact seed with same ID -> exact seed keeps ownership!
+    o_ac = Point(point_id="library:10", kind="track", name="Unknown - Gem", artist="Unknown", title="Gem", library_id=10)
+    o_ex = Point(point_id="track:gas|pop 4", kind="track", name="Gas - Pop 4", artist="Gas", title="Pop 4", cosine_id="shared-1")
+    res = seeds.resolve_move_origins(
+        [o_ac, o_ex], "seed", client=harness.cosine, discogs_client=None,
+        acoustic_proxy_lookup=lambda lid: proxy_res if lid == 10 else None,
+    )
+    assert res.seed_to_origin["shared-1"] == "track:gas|pop 4"
+    assert "shared-1" not in res.seed_priors
+
+    # 2. Two library seeds sharing their sole proxy still emit batch collapse warning!
+    o_ac2 = Point(point_id="library:11", kind="track", name="Unknown - Gem 2", artist="Unknown", title="Gem 2", library_id=11)
+    res_collapse = seeds.resolve_move_origins(
+        [o_ac, o_ac2], "seed", client=harness.cosine, discogs_client=None,
+        acoustic_proxy_lookup=lambda lid: proxy_res,
+    )
+    swap_notes = [n for n in res_collapse.notes if n["code"] == "S-N-SWAP-ACOUSTIC"]
+    assert swap_notes and "Hub collapse detected" in swap_notes[0]["message"]
+
+
+def test_stale_acoustic_proxy_404_does_not_abort_mixed_move(harness):
+    p = harness.providers
+    p.sources["exact-1"] = track("exact-1", "Valid Artist", "Valid Cut")
+    p.neighbors["exact-1"] = [track("pick-1", "Rec Artist", "Rec Cut", score=0.90)]
+    # stale-proxy is NOT in p.sources -> cosine returns 404 TRACK_NOT_FOUND
+
+    candidates = fuse_move_tracks(
+        ["stale-proxy", "exact-1"],
+        harness.cosine,
+        seed_to_origin={"stale-proxy": "library:1", "exact-1": "track:exact"},
+        origin_order=["library:1", "track:exact"],
+        seed_priors={"stale-proxy": 0.85},
+        ignorable_404_seeds={"stale-proxy"},
+    )
+    assert [c.ranked.track.id for c in candidates] == ["pick-1"]
+
+
+def test_api_search_does_not_overwrite_already_verified_library_cosine_id(slice_app):
+    world = slice_app
+    world.providers._track("wrong-feat", "Artist A feat. Y", "Song", video="vid-y")
+    with closing(storage.connect(world.cfg.db_path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO tracks(id,path,artist,album,title,label,cosine_verified,cosine_track_id) "
+            "VALUES (8099,?,?,?,?,?,1,?)",
+            ("/music/song.flac", "Artist A feat. X", "Alb", "Song", "Lbl", "verified-x"),
+        )
+    response = world.http.get("/api/search", params={"q": "Song", "source": "all"}).json()
+    lib_item = next(item for item in response["items"] if item["library_id"] == 8099)
+    assert lib_item["cosine_id"] == "verified-x"
+
+
+def test_astra_round2_regressions_n1_n2_m5_m12_m15(harness):
+    from cosine_digger import embeddings
+    from cosine_digger.playlists import Exclusions
+
+    p = harness.providers
+
+    # N1: Explicit track + its 10-track album still resolves all 10 unique tracks (not 9).
+    album = long_release_seed(harness, "release", range(1, 11))
+    res_n1 = seeds.resolve_move_origins(
+        [point(p.sources["entry-1"]), album], "seed",
+        client=harness.cosine, discogs_client=harness.discogs,
+    )
+    assert len(res_n1.resolved_tracks) == 10
+
+    # N2 & M5: Split track-level artist Other Act on Air release does NOT match Air;
+    # standalone prefix Air Supply does NOT match Air without ANV.
+    split_payload = {
+        "artists": [{"name": "Air"}],
+        "tracklist": [{"title": "Song", "artists": [{"name": "Other Act"}]}],
+    }
+    assert seeds._canonical_release_matches(split_payload, "Air", "Song") == []
+    prefix_payload = {
+        "artists": [{"name": "Air Supply"}],
+        "tracklist": [{"title": "Song"}],
+    }
+    assert seeds._canonical_release_matches(prefix_payload, "Air", "Song") == []
+
+    # M12: Two library seeds sharing a sole proxy that is ALSO an explicit exact seed still emit collapse warning!
+    p.sources["shared-ex"] = track("shared-ex", "Gas", "Pop 4")
+    proxy_res = embeddings.ProxySearchResult(
+        proxies=[embeddings.ProxyMatch("shared-ex", "Gas", "Pop 4", None, "landmark", "shared-ex", 0.90, 0.50)],
+        pool_tracks=1200, pool_artists=600, pool_too_small=False,
+    )
+    res_m12 = seeds.resolve_move_origins(
+        [
+            Point(point_id="track:gas|pop 4", kind="track", name="Gas - Pop 4", artist="Gas", title="Pop 4", cosine_id="shared-ex"),
+            Point(point_id="library:20", kind="track", name="U - 1", artist="U", title="1", library_id=20),
+            Point(point_id="library:21", kind="track", name="U - 2", artist="U", title="2", library_id=21),
+        ],
+        "seed", client=harness.cosine, discogs_client=None,
+        acoustic_proxy_lookup=lambda lid: proxy_res if lid in (20, 21) else None,
+    )
+    assert any(n["code"] == "S-N-ACOUSTIC-COLLAPSE" for n in res_m12.notes)
+
+    # M15: A 404'd 0.99 proxy must NOT supply proxy_sim for a surviving 0.76 proxy (no false drift at 0.78 direct sim).
+    p.sources["alive-76"] = track("alive-76", "Alive Proxy", "Cut")
+    p.neighbors["alive-76"] = [track("rec-78", "Rec Artist", "Rec Cut", score=0.90)]
+    mixed_proxy_res = embeddings.ProxySearchResult(
+        proxies=[
+            embeddings.ProxyMatch("dead-99", "Dead Proxy", "Gone", None, "landmark", "dead-99", 0.99, 0.60),
+            embeddings.ProxyMatch("alive-76", "Alive Proxy", "Cut", None, "landmark", "alive-76", 0.76, 0.45),
+        ],
+        pool_tracks=1200, pool_artists=600, pool_too_small=False,
+    )
+    events = list(api.run_move(
+        [Point(point_id="library:30", kind="track", name="U - 3", artist="U", title="3", library_id=30)],
+        "seed", False, client=harness.cosine, discogs_client=None, exclusions=Exclusions(),
+        acoustic_proxy_lookup=lambda lid: mixed_proxy_res,
+        acoustic_rerank=lambda res, cands: embeddings.rerank_candidates_by_seed_audio(
+            cands,
+            {"library:30": [1.0, 0.0, 0.0, 0.0]},
+            {"rec-78": [0.78, 0.6257, 0.0, 0.0]},
+            proxy_sims_by_origin={oid: info["proxy_sim"] for oid, info in res.acoustic_origins.items()},
+        ),
+    ))
+    picks = [ev.data for ev in events if ev.event == "pick"]
+    notes = [ev.data["code"] for ev in events if ev.event == "note"]
+    assert picks[0]["route"]["proxy_sim"] == 0.76
+    assert "S-N-ACOUSTIC-DRIFT" not in notes
+
+
+def test_artist_initials_folding_and_discogs_anv_q_fallback(harness, monkeypatch):
+    import httpx
+    from cosine_digger import discogs
+
+    monkeypatch.setattr(discogs, "pace", lambda *args: None)
+
+    # 1. Spaced and dotted multi-letter initials fold identically without breaking single-initial or prefix checks.
+    assert seeds._artist_matches_strict("Florian TM Zeisig", "Florian T M Zeisig")
+    assert seeds._artist_matches_strict("Florian T.M. Zeisig", "Florian T M Zeisig")
+    assert seeds._artist_matches_strict("Florian T. M. Zeisig", "Florian TM Zeisig")
+    assert seeds._artist_matches_strict("R.E.M.", "R E M")
+    assert not seeds._artist_matches_strict("J Dilla", "JDilla")
+    assert not seeds._artist_matches_strict("Klaus", "Klaus Wiese")
+
+    # 2. discogs_find_release falls back to q= when structured artist= search misses a Discogs ANV (TIBSLC*).
+    def dg_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/database/search":
+            if request.url.params.get("artist"):
+                return httpx.Response(200, json={"results": []})
+            if "TIBSLC" in (request.url.params.get("q") or ""):
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "id": 18813670,
+                                "title": "TIBSLC* - Delusive Tongue Shifts",
+                                "uri": "/release/18813670",
+                            }
+                        ]
+                    },
+                )
+        if request.url.path == "/releases/18813670":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 18813670,
+                    "title": "Delusive Tongue Shifts",
+                    "artists": [
+                        {
+                            "name": "The International Billionaire's Secret Love Child",
+                            "anv": "TIBSLC",
+                        }
+                    ],
+                    "tracklist": [{"position": "A1", "title": "Soft Afternoon Pressure"}],
+                },
+            )
+        return httpx.Response(404, json={})
+
+    p = harness.providers
+    p.searches["The International Billionaire's Secret Love Child"] = [
+        track("5241755", "The International Billionaire's Secret Love Child", "Beachlife"),
+        track("5241757", "The International Billionaire's Secret Love Child", "Nightmode"),
+    ]
+    dg = httpx.Client(transport=httpx.MockTransport(dg_handler))
+    try:
+        assert (
+            seeds.discogs_find_release("TIBSLC", "Delusive Tongue Shifts", client=dg)
+            == "https://www.discogs.com/release/18813670"
+        )
+        origin = Point(
+            point_id="library:26",
+            kind="track",
+            name="TIBSLC - Soft Afternoon Pressure",
+            artist="TIBSLC",
+            title="Soft Afternoon Pressure",
+            library_id=26,
+            indexed=False,
+        )
+        res = seeds.resolve_move_origins(
+            [origin],
+            "track",
+            client=harness.cosine,
+            discogs_client=dg,
+            library_meta=lambda lid: {
+                "artist": "TIBSLC",
+                "album": "Delusive Tongue Shifts",
+                "title": "Soft Afternoon Pressure",
+            },
+        )
+        assert res.origins[0].resolution == "substituted"
+        assert [t.id for t in res.resolved_tracks] == ["5241755", "5241757"]
+        assert [n["code"] for n in res.notes] == ["S-N-SWAP-FILE"]
+        assert res.acoustic_origins["library:26"]["library_id"] == 26
+    finally:
+        dg.close()

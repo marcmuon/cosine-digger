@@ -262,16 +262,44 @@ def _compute_serendipity(
 
 def merge_anchor_lists(
     lists: dict[str, list[Track]], seed_groups: dict[str, str], limit: int,
+    *, seed_priors: dict[str, float] | None = None,
 ) -> dict[str, list[Track]]:
     """One neighbour list per anchor. An anchor that resolved to several
     recordings takes their neighbours in turn (each one's best, then each
     one's second, ...) cut to ``limit``, so it brings as many candidates, at
-    the same ranks, as an anchor with one recording. Keyed by its first id."""
+    the same ranks, as an anchor with one recording. Keyed by its first id.
+
+    When ``seed_priors`` is supplied for a multi-recording group, neighbours
+    within that group are ordered by weighted proxy RRF so higher-similarity
+    proxies carry more weight while keeping single-origin grouping intact."""
     groups: dict[str, list[str]] = {}
     for sid in lists:
         groups.setdefault(seed_groups.get(sid, sid), []).append(sid)
     merged: dict[str, list[Track]] = {}
     for ids in groups.values():
+        if len(ids) > 1 and seed_priors and any(sid in seed_priors for sid in ids):
+            track_by_id: dict[str, Track] = {}
+            weighted_scores: dict[str, float] = {}
+            first_seen: dict[str, int] = {}
+            seq = 0
+            for sid in ids:
+                prior = float(seed_priors.get(sid, 1.0))
+                seen_in_seed: set[str] = set()
+                for rank, track in enumerate(lists[sid]):
+                    if track.id in seen_in_seed:
+                        continue
+                    seen_in_seed.add(track.id)
+                    if track.id not in track_by_id:
+                        track_by_id[track.id] = track
+                        first_seen[track.id] = seq
+                        seq += 1
+                    weighted_scores[track.id] = weighted_scores.get(track.id, 0.0) + prior / (60 + rank)
+            ordered_ids = sorted(
+                track_by_id,
+                key=lambda tid: (-weighted_scores[tid], first_seen[tid]),
+            )
+            merged[ids[0]] = [track_by_id[tid] for tid in ordered_ids[:limit]]
+            continue
         out: list[Track] = []
         seen: set[str] = set()
         for row in zip_longest(*(lists[sid] for sid in ids)):
@@ -449,7 +477,10 @@ def move_why(route: dict, origin_names: dict[str, str] | None = None) -> str:
 
 def fuse_move_tracks(seed_ids: list[str], client: CosineClient, *,
                      seed_to_origin: dict[str, str], origin_order: list[str],
-                     limit_per_seed: int = 100) -> list[MoveCandidate]:
+                     limit_per_seed: int = 100,
+                     seed_priors: dict[str, float] | None = None,
+                     ignorable_404_seeds: set[str] | None = None,
+                     dropped_404_seeds: set[str] | None = None) -> list[MoveCandidate]:
     """One RRF vote per requested origin, with all raw grouped maxima intact.
 
     Combine recording aliases before collecting attribution and origin votes. Unmeasured entries
@@ -469,7 +500,31 @@ def fuse_move_tracks(seed_ids: list[str], client: CosineClient, *,
         raise ValueError("every recording must belong to a requested origin")
     if not seed_ids:
         return []
-    responses = ordered_map(lambda seed: client.similar(seed, limit=limit_per_seed), seed_ids)
+    from .client import CosineHTTPError
+
+    ignorable = ignorable_404_seeds or set()
+
+    def _fetch_similar(seed: str):
+        try:
+            return client.similar(seed, limit=limit_per_seed)
+        except CosineHTTPError as exc:
+            is_not_found = (
+                exc.status_code == 404
+                and isinstance(exc.payload, dict)
+                and exc.payload.get("code") == "TRACK_NOT_FOUND"
+            )
+            if seed in ignorable and is_not_found:
+                if dropped_404_seeds is not None:
+                    dropped_404_seeds.add(seed)
+                return None
+            raise
+
+    raw_responses = ordered_map(_fetch_similar, seed_ids)
+    kept_pairs = [(seed, resp) for seed, resp in zip(seed_ids, raw_responses) if resp is not None]
+    if not kept_pairs:
+        return []
+    seed_ids = [seed for seed, _ in kept_pairs]
+    responses = [resp for _, resp in kept_pairs]
     sources = [response.source_track for response in responses]
     source_ids = set(seed_ids)
     source_keys = {track_key(track) for track in sources} - {"|"}
@@ -495,7 +550,19 @@ def fuse_move_tracks(seed_ids: list[str], client: CosineClient, *,
             if track.score is not None and (scores[origin] is None or track.score > scores[origin]):
                 scores[origin] = track.score
             tracks[index] = recording
-    grouped = merge_anchor_lists(lists, seed_to_origin, limit_per_seed)
+    grouped = merge_anchor_lists(lists, seed_to_origin, limit_per_seed, seed_priors=seed_priors)
+    grouped_priors: dict[str, float] | None = None
+    if seed_priors:
+        grouped_priors = {}
+        origin_to_seeds: dict[str, list[str]] = {}
+        for sid in lists:
+            origin_to_seeds.setdefault(seed_to_origin.get(sid, sid), []).append(sid)
+        for group_ids in origin_to_seeds.values():
+            key_sid = group_ids[0]
+            if any(sid in seed_priors for sid in group_ids):
+                grouped_priors[key_sid] = max(float(seed_priors.get(sid, 1.0)) for sid in group_ids)
+            else:
+                grouped_priors[key_sid] = 1.0
     candidates: dict[str, dict[str, Any]] = {}
     ranks = {}
     for seed, tracks in grouped.items():
@@ -507,7 +574,7 @@ def fuse_move_tracks(seed_ids: list[str], client: CosineClient, *,
             measured = raw[track.id][seed_to_origin[seed]]
             entry["seed_scores"][seed] = measured if measured is not None else 0.0
     weights = _compute_seed_weights({seed: set(ids) for seed, ids in ranks.items()}, 2.0)
-    rrf = score_rrf_batch(candidates, weights, seed_rank_lists=ranks)
+    rrf = score_rrf_batch(candidates, weights, seed_rank_lists=ranks, seed_priors=grouped_priors)
     basis = max(rrf.values(), default=0.0)
     resolved_origins = set(seed_to_origin[seed] for seed in seed_ids)
     first_resolved = next(origin for origin in origin_order if origin in resolved_origins)

@@ -107,11 +107,14 @@ def test_doctor_offline_json_and_sources(monkeypatch, isolated_home):
     payload = json.loads(result.output)
     assert set(payload) == {"checks", "config"}
     assert set(payload["checks"]) == {
-        "cosine_token", "discogs_token", "exa_api_key", "youtube_login", "music_dir", "db"
+        "cosine_token", "discogs_token", "exa_api_key", "youtube_login", "music_dir", "audio_rerank", "db"
     }
-    for item in payload["checks"].values():
+    for name, item in payload["checks"].items():
         assert set(item) == {"status", "detail", "source"}
-        assert item["status"] == "ok"
+        if name == "audio_rerank":
+            assert item["status"] in {"ok", "off"}
+        else:
+            assert item["status"] == "ok"
         assert isinstance(item["detail"], str)
         assert item["source"] in {"default", "settings", "env", "legacy"}
     assert payload["checks"]["cosine_token"]["source"] == "settings"
@@ -129,9 +132,12 @@ def test_doctor_missing_and_corrupt_files(monkeypatch, isolated_home):
     assert result.exit_code == 1
     checks = json.loads(result.output)["checks"]
     # Optional items that aren't set up are "off", not "warn" (P8); a missing database still warns.
+    from cosine_digger import embeddings as _emb
+
+    expected_audio = "ok" if (_emb.has_mert_extra() or _emb.has_audio_extra()) else "off"
     assert {name: check["status"] for name, check in checks.items()} == {
         "cosine_token": "fail", "discogs_token": "off", "exa_api_key": "off", "youtube_login": "off",
-        "music_dir": "off", "db": "warn"}
+        "music_dir": "off", "audio_rerank": expected_audio, "db": "warn"}
     assert not (isolated_home / ".cosine-digger").exists()
 
     monkeypatch.setenv("COSINE_API_TOKEN", "private-token")

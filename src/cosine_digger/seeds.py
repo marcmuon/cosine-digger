@@ -42,6 +42,7 @@ Notify = Callable[[str], None]
 ReleaseMeta = Callable[[str], dict]
 FindRelease = Callable[[str, str], "str | None"]
 LibraryMeta = Callable[[int], dict[str, Any] | None]
+AcousticProxyLookup = Callable[[int], Any | None]
 
 LABEL_FALLBACK_MAX_TRACKS = 3
 CREDIT_FALLBACK_MAX_TRACKS = 2
@@ -76,8 +77,10 @@ def _artist_matches_strict(expected: str, actual: str) -> bool:
 
     'klaus' matches 'Klaus' or 'KLAUS' but NOT 'Klaus Wiese'.
     'Aphex Twin' matches 'aphex twin' or 'Aphex Twin'.
+    Multi-letter initials ('Florian TM Zeisig' <-> 'Florian T M Zeisig') match
+    without altering permanent recording keys.
     """
-    e, a = _fold_artist(expected), _fold_artist(actual)
+    e, a = _fold_artist_match(expected), _fold_artist_match(actual)
     return bool(e and a) and e == a
 
 
@@ -97,7 +100,11 @@ def _title_matches(expected: str, actual: str) -> bool:
     return bool(e and a) and e == a
 
 
-_FEAT_TITLE_SUFFIX = re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]]+[\)\]]\s*$", re.IGNORECASE)
+_FEAT_TITLE_SUFFIX = re.compile(r"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\s+([^\)\]]+)[\)\]]\s*$", re.IGNORECASE)
+_VERSION_IN_PAREN = re.compile(
+    r"\b(?:remix|mix|edit|dub|version|rework|vip|live|acoustic|instrumental|radio|extended|club|remaster(?:ed)?|bootleg|refix)\b",
+    re.IGNORECASE,
+)
 _FEAT_ARTIST_SPLIT = re.compile(r"\s+(?:feat\.?|ft\.?|featuring|with)\s+", re.IGNORECASE)
 _COLLAB_SPLIT = re.compile(r"\s*(?:&|,|/|\+)\s*|\s+(?:and|x)\s+", re.IGNORECASE)
 _GENERIC_TITLES = frozenset({"intro", "outro", "untitled", "interlude", "skit"})
@@ -107,8 +114,19 @@ def _title_folded(text: str) -> str:
     return recording_title(unicodedata.normalize("NFKC", text or "").translate(_ARTIST_PUNCTUATION))
 
 
+def _extract_title_feat(text: str) -> list[str]:
+    match = _FEAT_TITLE_SUFFIX.search((text or "").strip())
+    if not match or _VERSION_IN_PAREN.search(match.group(1)):
+        return []
+    return [p for p in (_norm_artist_part(item) for item in _COLLAB_SPLIT.split(match.group(1))) if p]
+
+
 def _strip_title_feat(text: str) -> str:
-    return _title_folded(_FEAT_TITLE_SUFFIX.sub("", (text or "").strip()))
+    raw = (text or "").strip()
+    match = _FEAT_TITLE_SUFFIX.search(raw)
+    if match and not _VERSION_IN_PAREN.search(match.group(1)):
+        raw = raw[: match.start()].strip()
+    return _title_folded(raw)
 
 
 def _title_matches_track(expected: str, actual: str) -> bool:
@@ -202,15 +220,33 @@ def _track_artist_matches(expected: str, actual: str, *, allow_collab_prefix: bo
     return False
 
 
+def _feat_parts_conflict(e_feat: list[str], a_feat: list[str], *, allow_prefix: bool) -> bool:
+    """True when both sides specify featured artists that do not match."""
+    if not e_feat or not a_feat:
+        return False
+    if set(e_feat) == set(a_feat):
+        return False
+    if allow_prefix and _collab_parts_match(e_feat, a_feat, allow_prefix=True):
+        return False
+    return True
+
+
 def track_recording_matches(expected_artist: str, expected_title: str,
                             actual_artist: str, actual_title: str) -> bool:
     """Exact recording match across minor file-tag vs. cosine.club metadata differences."""
     if _artist_matches_strict(expected_artist, actual_artist) and _title_matches(expected_title, actual_title):
         return True
+    if _strip_title_feat(expected_title) in _GENERIC_TITLES or _strip_title_feat(actual_title) in _GENERIC_TITLES:
+        return False
     if not _title_matches_track(expected_title, actual_title):
         return False
-    allow_prefix = _strip_title_feat(expected_title) not in _GENERIC_TITLES
-    return _track_artist_matches(expected_artist, actual_artist, allow_collab_prefix=allow_prefix)
+    e_primary, e_art_feat = _split_artist_parts(expected_artist)
+    a_primary, a_art_feat = _split_artist_parts(actual_artist)
+    e_feat_all = list(dict.fromkeys([*e_art_feat, *_extract_title_feat(expected_title)]))
+    a_feat_all = list(dict.fromkeys([*a_art_feat, *_extract_title_feat(actual_title)]))
+    if _feat_parts_conflict(e_feat_all, a_feat_all, allow_prefix=True):
+        return False
+    return _track_artist_matches(expected_artist, actual_artist, allow_collab_prefix=True)
 
 
 def _youtube_title(url: str, *, fetch: Callable | None = None) -> str | None:
@@ -282,13 +318,28 @@ _ARTIST_PUNCTUATION = str.maketrans({
 })
 
 
+_INITIAL_SEQ = re.compile(r"\b(?:[a-z]\.\s*)+[a-z]\.(?!\w)|\b(?!x\b)[a-z](?:\s+(?!x\b)[a-z])+\b")
+
+
 def _fold_artist(name: str) -> str:
     return _fold(unicodedata.normalize("NFKC", name or "").translate(_ARTIST_PUNCTUATION))
+
+
+def _fold_artist_match(name: str) -> str:
+    """Artist folding for matching (collapses multi-letter initials without changing track_key)."""
+    folded = _fold_artist(name)
+    return _INITIAL_SEQ.sub(lambda m: re.sub(r"[\s.]+", "", m.group(0)), folded)
 
 
 def _norm_artist(name: str) -> str:
     # Discogs adds numeric disambiguators to otherwise identical artist names.
     return re.sub(r"\s*\(\d+\)\s*$", "", _fold_artist(name)).strip()
+
+
+def _norm_artist_match(name: str) -> str:
+    """Normalized artist comparison for search/fallback matching (preserves permanent track_key)."""
+    norm = _norm_artist(name)
+    return _INITIAL_SEQ.sub(lambda m: re.sub(r"[\s.]+", "", m.group(0)), norm)
 
 
 def _discogs_release_meta(url: str, client=None) -> dict:
@@ -299,32 +350,13 @@ def _discogs_release_meta(url: str, client=None) -> dict:
     return _fetch_discogs_payload(kind, resource_id, client=client)
 
 
-def discogs_find_release(
+def _match_discogs_release_results(
+    results: list[dict[str, Any]],
     artist: str,
     album: str,
-    client=None,
-    *,
-    raise_errors: bool = False,
     label: str | None = None,
 ) -> str | None:
-    """Find the Discogs release page for "Artist - Album" (uses DISCOGS_TOKEN).
-
-    Only an exact (case- and space-folded) title plus a credited-artist match counts
-    (or, when ``label`` is supplied, an exact title plus matching label or structured
-    track-artist match).
-    """
-    try:
-        payload = _discogs_request(
-            client, f"{DISCOGS_API}/database/search",
-            {"type": "release", "artist": artist, "release_title": album, "per_page": 10},
-            None, None,
-        )
-    except DiscogsError:
-        if raise_errors:
-            raise
-        return None
     wanted_artist, wanted_title = _norm_artist(artist), _fold(album)
-    results = payload.get("results") or []
     for item in results:
         found_artist, sep, found_title = (item.get("title") or "").partition(" - ")
         if not sep:
@@ -354,6 +386,48 @@ def discogs_find_release(
     return None
 
 
+def discogs_find_release(
+    artist: str,
+    album: str,
+    client=None,
+    *,
+    raise_errors: bool = False,
+    label: str | None = None,
+) -> str | None:
+    """Find the Discogs release page for "Artist - Album" (uses DISCOGS_TOKEN).
+
+    Only an exact (case- and space-folded) title plus a credited-artist match counts
+    (or, when ``label`` is supplied, an exact title plus matching label or structured
+    track-artist match). Falls back to a free-text ``q=`` release search when the
+    structured ``artist=`` search misses Discogs ANVs (e.g. ``TIBSLC*``).
+    """
+    queries = (
+        {"type": "release", "artist": artist, "release_title": album, "per_page": 10},
+        {"type": "release", "q": f"{artist} {album}".strip(), "per_page": 10},
+    )
+    for params in queries:
+        try:
+            payload = _discogs_request(
+                client, f"{DISCOGS_API}/database/search",
+                params,
+                None, None,
+            )
+        except DiscogsHTTPError as exc:
+            if exc.status_code == 404:
+                continue
+            if raise_errors:
+                raise
+            return None
+        except DiscogsError:
+            if raise_errors:
+                raise
+            return None
+        matched = _match_discogs_release_results(payload.get("results") or [], artist, album, label)
+        if matched:
+            return matched
+    return None
+
+
 def resolve_album_text(
     artist: str,
     album: str,
@@ -372,6 +446,8 @@ def resolve_album_text(
     linked Discogs release has the same title and credits the same artist.
     Without that evidence nothing is returned (no guessing).
     """
+    from .chain import BudgetExhausted
+
     fetch = release_meta or (lambda url: _discogs_release_meta(url, client=discogs_client))
     wanted_title, wanted_artist = _fold(album), _norm_artist(artist)
     if not wanted_title or not wanted_artist:
@@ -393,7 +469,7 @@ def resolve_album_text(
         if url not in releases:
             try:
                 releases[url] = fetch(url) or {}
-            except DiscogsError:
+            except (DiscogsError, BudgetExhausted):
                 releases[url] = {}
         release = releases[url]
         credited = {_norm_artist(a.get("name") or "") for a in release.get("artists") or []}
@@ -406,7 +482,10 @@ def resolve_album_text(
         return verified
     # Search hits usually carry no release link; ask Discogs for the release
     # itself and resolve it like a pasted release URL.
-    url = (find_release or (lambda a, b: discogs_find_release(a, b, client=discogs_client)))(artist, album)
+    try:
+        url = (find_release or (lambda a, b: discogs_find_release(a, b, client=discogs_client)))(artist, album)
+    except (DiscogsError, BudgetExhausted):
+        return []
     if not url:
         return []
     (notify or _quiet)(f"[dim]Album found on Discogs: {url}[/dim]")
@@ -588,9 +667,11 @@ def resolve_seed(
             if _unavailable(say, exc):
                 return []
         # Fallback: fetch tracklist from Discogs API, search each track on cosine.club
+        from .chain import BudgetExhausted
+
         try:
             release_tracks = fetch_release_tracks(seed, client=discogs_client)
-        except DiscogsError as exc:
+        except (DiscogsError, BudgetExhausted) as exc:
             say(f"[yellow]Discogs API fallback failed: {exc}[/]")
             return []
         if not release_tracks:
@@ -654,8 +735,23 @@ def resolve_seed(
         return []
     if not tracks:
         if parsed:
+            find_cache: dict[str, Any] = {"searched": False, "url": None}
+
+            def cached_find(a: str, b: str) -> str | None:
+                if not find_cache["searched"]:
+                    find_cache["searched"] = True
+                    from .chain import BudgetExhausted
+
+                    try:
+                        find_cache["url"] = (
+                            find_release or (lambda x, y: discogs_find_release(x, y, client=discogs_client))
+                        )(a, b)
+                    except (DiscogsError, BudgetExhausted):
+                        find_cache["url"] = None
+                return find_cache["url"]
+
             album_tracks = resolve_album_text(
-                parsed[0], parsed[1], client, release_meta=release_meta, find_release=find_release,
+                parsed[0], parsed[1], client, release_meta=release_meta, find_release=cached_find,
                 discogs_client=discogs_client, limit=max_per_release, notify=notify,
             )
             if album_tracks:
@@ -668,7 +764,7 @@ def resolve_seed(
                     max_per_release=max_per_release,
                     notify=say,
                     release_meta=release_meta,
-                    find_release=find_release,
+                    find_release=cached_find,
                 )
                 if label_tracks:
                     return label_tracks
@@ -703,9 +799,24 @@ def resolve_seed(
                 top = relaxed[0]
                 say(f"[dim]Resolved: {top.artist} - {_track_title(top)}[/dim]")
                 return [top]
+            find_cache_r: dict[str, Any] = {"searched": False, "url": None}
+
+            def cached_find_r(a: str, b: str) -> str | None:
+                if not find_cache_r["searched"]:
+                    find_cache_r["searched"] = True
+                    from .chain import BudgetExhausted
+
+                    try:
+                        find_cache_r["url"] = (
+                            find_release or (lambda x, y: discogs_find_release(x, y, client=discogs_client))
+                        )(a, b)
+                    except (DiscogsError, BudgetExhausted):
+                        find_cache_r["url"] = None
+                return find_cache_r["url"]
+
             album_tracks = resolve_album_text(
                 expected_artist, expected_title, client,
-                release_meta=release_meta, find_release=find_release,
+                release_meta=release_meta, find_release=cached_find_r,
                 discogs_client=discogs_client, limit=max_per_release, notify=notify,
             )
             if album_tracks:
@@ -718,7 +829,7 @@ def resolve_seed(
                     max_per_release=max_per_release,
                     notify=say,
                     release_meta=release_meta,
-                    find_release=find_release,
+                    find_release=cached_find_r,
                 )
                 if label_tracks:
                     return label_tracks
@@ -1083,7 +1194,10 @@ def _cli_label_fallback(
     """Optional CLI label fallback for unindexed 'Artist - Title' seeds."""
     from .chain import BudgetExhausted
 
-    url = (find_release or (lambda a, b: discogs_find_release(a, b, client=discogs_client)))(artist, title)
+    try:
+        url = (find_release or (lambda a, b: discogs_find_release(a, b, client=discogs_client)))(artist, title)
+    except (DiscogsError, BudgetExhausted):
+        return []
     if not url:
         return []
     try:
@@ -1131,11 +1245,30 @@ def _cli_label_fallback(
             if _unavailable(notify, exc):
                 break
             continue
+        expected_release_artist = _norm_artist(release.artist)
+        tracklist_titles: set[str] | None = None
         for item in results:
-            if item.id not in seen_ids and _artist_matches(release.artist, item.artist):
-                resolved.append(item)
-                seen_ids.add(item.id)
-                break
+            if item.id in seen_ids or _norm_artist(item.artist) != expected_release_artist:
+                continue
+            if tracklist_titles is None:
+                if release.id:
+                    try:
+                        rel_url = f"https://www.discogs.com/{getattr(release, 'type', 'release')}/{release.id}"
+                        rel_payload = (release_meta or (lambda u: _discogs_release_meta(u, client=discogs_client)))(rel_url) or {}
+                        tracklist_titles = {
+                            recording_title(rt.title)
+                            for rt in build_release_tracks(rel_payload)
+                            if _norm_artist(rt.artist) == expected_release_artist
+                        }
+                    except (DiscogsError, BudgetExhausted):
+                        tracklist_titles = set()
+                else:
+                    tracklist_titles = set()
+            if not tracklist_titles or recording_title(_track_title(item)) not in tracklist_titles:
+                continue
+            resolved.append(item)
+            seen_ids.add(item.id)
+            break
     if resolved:
         noun = "track" if len(resolved) == 1 else "tracks"
         titles = ", ".join(_track_title(track) for track in resolved)
@@ -1181,20 +1314,23 @@ def _move_discography(point: Point, kind: str, client: CosineClient,
     if not resource_id or not resource_id.isascii() or not resource_id.isdigit() or int(resource_id) < 1:
         raise ValueError(f"{kind} origins require a valid Discogs id")
     if kind == "label":
+        person_page_error = None
         releases = fetch_label_releases(resource_id, limit=20, client=discogs_client)
     elif kind == "person":
         from .discogs import ArtistRelease
 
         releases = []
+        person_page_error: Exception | None = None
         # Discogs groups Main releases before credits, even when sorted by year.
         for page in range(1, 6):
             try:
                 payload = _discogs_request(discogs_client, f"{DISCOGS_API}/artists/{resource_id}/releases",
                                           {"sort": "year", "sort_order": "desc", "page": page, "per_page": 100},
                                           None, None)
-            except (DiscogsError, BudgetExhausted):
+            except (DiscogsError, BudgetExhausted) as exc:
                 if not releases:
                     raise
+                person_page_error = exc
                 break
             releases.extend(ArtistRelease(
                 id=str(item.get("id", "")), title=item.get("title", ""), artist=item.get("artist", ""),
@@ -1204,6 +1340,7 @@ def _move_discography(point: Point, kind: str, client: CosineClient,
             if len(releases) >= 20 or page >= (payload.get("pagination") or {}).get("pages", 1):
                 break
     else:
+        person_page_error = None
         limit = 20
         while True:
             releases = fetch_artist_releases(resource_id, limit=limit, client=discogs_client)
@@ -1306,6 +1443,8 @@ def _move_discography(point: Point, kind: str, client: CosineClient,
             break
     if discogs_exhausted is not None and not resolved:
         raise discogs_exhausted
+    if person_page_error is not None and not resolved:
+        raise person_page_error
     if emit_notes and kind == "label" and len(resolved) < max_tracks:
         notes.append(_move_note("S-N-LABEL-FEW", {"m": len(resolved), "Label": point.name},
                      f"Only {len(resolved)} of the newest releases on {point.name} are on cosine.club, "
@@ -1317,77 +1456,77 @@ def _move_discography(point: Point, kind: str, client: CosineClient,
 
 
 def _canonical_release_matches(
-    payload: dict[str, Any], artist: str, title: str, *, label: str | None = None
+    payload: dict[str, Any], artist: str, title: str
 ) -> list[tuple[str, str]]:
-    """Extract canonical Discogs (artist, title) pairs matching a seed track on this release."""
-    release_tracks = [
-        rt for rt in build_release_tracks(payload)
-        if _title_matches_track(title, rt.title)
-    ]
-    if not release_tracks:
-        return []
+    """Extract canonical Discogs (artist, title) pairs corroborated by artist or ANV evidence.
+
+    Track-level artist credits take strict precedence over release-level credits on
+    splits/compilations, and standalone word-prefix matches without ANV are rejected.
+    """
     wanted_artist = _norm_artist(artist)
-    wanted_label = _norm_artist(label) if (label and not _is_placeholder_label(label)) else None
 
     def artist_entries_match(entries: list[Any]) -> bool:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
             anv = _norm_artist(entry.get("anv") or "")
-            name = _norm_artist(entry.get("name") or "")
+            raw_name = (entry.get("name") or "").strip()
+            name = _norm_artist(raw_name)
             if anv and anv == wanted_artist:
                 return True
-            if name and (name == wanted_artist or _word_prefix_match(wanted_artist, name)):
+            if name and name == wanted_artist:
+                return True
+            if raw_name and _track_artist_matches(artist, raw_name):
                 return True
         return False
 
-    corroborated = artist_entries_match(payload.get("artists") or [])
-    if not corroborated:
-        for item in payload.get("tracklist") or []:
-            if isinstance(item, dict) and _title_matches_track(title, item.get("title") or ""):
-                if artist_entries_match(item.get("artists") or []):
-                    corroborated = True
-                    break
-    if not corroborated:
-        corroborated = any(
-            _track_artist_matches(artist, rt.artist) or _word_prefix_match(wanted_artist, _norm_artist(rt.artist))
-            for rt in release_tracks
-        )
-    if not corroborated and wanted_label:
-        corroborated = any(
-            isinstance(entry, dict) and _norm_artist(entry.get("name") or "") == wanted_label
-            for entry in (payload.get("labels") or [])
-        )
-    if not corroborated:
-        return []
+    def format_artists(entries: list[Any]) -> str:
+        names = [
+            re.sub(r"\s*\(\d+\)\s*$", "", (e.get("name") or "").strip())
+            for e in entries
+            if isinstance(e, dict) and (e.get("name") or "").strip()
+        ]
+        return " & ".join(names)
+
+    release_artists = [e for e in (payload.get("artists") or []) if isinstance(e, dict)]
+    release_artist_name = format_artists(release_artists)
+    release_corroborated = artist_entries_match(release_artists)
+
     pairs: list[tuple[str, str]] = []
     seen_pairs: set[tuple[str, str]] = set()
-    for rt in release_tracks:
-        key = (_norm_artist(rt.artist), _strip_title_feat(rt.title))
-        if rt.artist and key not in seen_pairs:
+    for item in payload.get("tracklist") or []:
+        if not isinstance(item, dict):
+            continue
+        item_title = (item.get("title") or "").strip()
+        if not item_title or not _title_matches_track(title, item_title):
+            continue
+        track_artists = [e for e in (item.get("artists") or []) if isinstance(e, dict)]
+        if track_artists:
+            # Explicit track-level artist credits: never let release-level artist authorize a different act!
+            if not artist_entries_match(track_artists):
+                continue
+            canon_artist = format_artists(track_artists)
+        else:
+            if not release_corroborated:
+                continue
+            canon_artist = release_artist_name
+        key = (_norm_artist(canon_artist), _strip_title_feat(item_title))
+        if canon_artist and key not in seen_pairs:
             seen_pairs.add(key)
-            pairs.append((rt.artist, rt.title))
+            pairs.append((canon_artist, item_title))
     return pairs
 
 
-def _move_fallback_discogs(
+def _make_discogs_fallback_ctx(
     point: Point,
     artist: str,
     title: str,
-    client: CosineClient,
     discogs_client: httpx.Client,
     budget: _MoveCosineBudget,
     *,
     library_meta: LibraryMeta | None = None,
-    fallback: dict[str, Any] | None = None,
-    exact_hits: list[Track] | None = None,
-) -> tuple[list[Track], str]:
-    """Discogs canonical-artist exact match, then zero-ML label and credit fallbacks."""
-    from .chain import BudgetExhausted
-
-    budget.check_cancelled()
-    if budget.remaining <= 0:
-        return [], "missing"
+) -> dict[str, Any]:
+    """Build a per-origin Discogs context shared across canonical exact, label and credit checks."""
     meta = library_meta(point.library_id) if (point.library_id is not None and library_meta is not None) else None
     meta_album = ((meta.get("album") if meta else None) or "").strip() or None
     meta_label = ((meta.get("label") if meta else None) or "").strip() or None
@@ -1402,17 +1541,25 @@ def _move_fallback_discogs(
     elif meta_discogs_label and not _is_placeholder_label(meta_discogs_label):
         effective_label = meta_discogs_label
 
-    cached_checked = False
-    search_checked = False
-    cached_payload: dict[str, Any] = {}
-    cached_url = ""
+    ctx: dict[str, Any] = {
+        "meta_album": meta_album,
+        "meta_discogs_label": meta_discogs_label,
+        "meta_discogs_label_id": meta_discogs_label_id,
+        "meta_discogs_release_id": meta_discogs_release_id,
+        "meta_discogs_url": meta_discogs_url,
+        "effective_label": effective_label,
+        "cached_checked": False,
+        "search_checked": False,
+        "payload": {},
+        "url": "",
+        "canonical_pairs": None,
+    }
 
     def load_release_payload(*, allow_search: bool = True) -> tuple[dict[str, Any], str]:
-        nonlocal cached_checked, search_checked, cached_payload, cached_url
-        if cached_payload:
-            return cached_payload, cached_url
-        if not cached_checked:
-            cached_checked = True
+        if ctx["payload"]:
+            return ctx["payload"], ctx["url"]
+        if not ctx["cached_checked"]:
+            ctx["cached_checked"] = True
             budget.check_cancelled()
             candidate_url: str | None = None
             if meta_discogs_release_id:
@@ -1424,10 +1571,10 @@ def _move_fallback_discogs(
             if candidate_url:
                 payload, resolved_url = _move_credit_payload(candidate_url, discogs_client)
                 if payload:
-                    cached_payload, cached_url = payload, resolved_url
-                    return cached_payload, cached_url
-        if allow_search and not search_checked:
-            search_checked = True
+                    ctx["payload"], ctx["url"] = payload, resolved_url
+                    return ctx["payload"], ctx["url"]
+        if allow_search and not ctx["search_checked"]:
+            ctx["search_checked"] = True
             budget.check_cancelled()
             found_url = discogs_find_release(
                 artist, meta_album or title, client=discogs_client,
@@ -1436,44 +1583,123 @@ def _move_fallback_discogs(
             if found_url:
                 payload, resolved_url = _move_credit_payload(found_url, discogs_client)
                 if payload:
-                    cached_payload, cached_url = payload, resolved_url
-        return cached_payload, cached_url
+                    ctx["payload"], ctx["url"] = payload, resolved_url
+        return ctx["payload"], ctx["url"]
+
+    ctx["load_release_payload"] = load_release_payload
+    return ctx
+
+
+def _move_canonical_exact_discogs(
+    artist: str,
+    title: str,
+    client: CosineClient,
+    budget: _MoveCosineBudget,
+    *,
+    ctx: dict[str, Any],
+    exact_hits: list[Track] | None = None,
+) -> list[Track]:
+    """Bounded Discogs canonical-artist / ANV exact match run BEFORE substitutions."""
+    from .chain import BudgetExhausted
+
+    has_title_hit = any(_title_matches_track(title, _track_title(h)) for h in (exact_hits or ()))
+    has_cached_release = bool(ctx["meta_discogs_release_id"] or ctx["meta_discogs_url"])
+    if not (has_title_hit or (has_cached_release and budget.remaining >= 2)):
+        return []
+    try:
+        payload, _ = ctx["load_release_payload"](allow_search=has_title_hit)
+    except (BudgetExhausted, DiscogsAuthError):
+        return []
+    if not payload:
+        return []
+    canonical_pairs = _canonical_release_matches(payload, artist, title)
+    ctx["canonical_pairs"] = canonical_pairs
+    for canon_artist, canon_title in canonical_pairs:
+        hit = next(
+            (
+                h for h in (exact_hits or ())
+                if track_recording_matches(canon_artist, canon_title, h.artist, _track_title(h))
+            ),
+            None,
+        )
+        if hit is not None:
+            return [hit]
+        if (
+            (_norm_artist(canon_artist), _strip_title_feat(canon_title))
+            != (_norm_artist(artist), _strip_title_feat(title))
+            and budget.remaining > 0
+        ):
+            matched, _ = _move_exact_with_hits(canon_artist, canon_title, client, budget)
+            if matched:
+                return matched
+    return []
+
+
+def _move_fallback_discogs(
+    point: Point,
+    artist: str,
+    title: str,
+    client: CosineClient,
+    discogs_client: httpx.Client,
+    budget: _MoveCosineBudget,
+    *,
+    library_meta: LibraryMeta | None = None,
+    fallback: dict[str, Any] | None = None,
+    exact_hits: list[Track] | None = None,
+    ctx: dict[str, Any] | None = None,
+) -> tuple[list[Track], str]:
+    """Discogs canonical-artist swap (if not already checked), then label and credit fallbacks."""
+    from .chain import BudgetExhausted
+
+    budget.check_cancelled()
+    if budget.remaining <= 0:
+        return [], "missing"
+    if ctx is None:
+        ctx = _make_discogs_fallback_ctx(
+            point, artist, title, discogs_client, budget, library_meta=library_meta
+        )
+    effective_label: str | None = ctx["effective_label"]
+    meta_discogs_label: str | None = ctx["meta_discogs_label"]
+    meta_discogs_label_id: str | None = ctx["meta_discogs_label_id"]
+    load_release_payload = ctx["load_release_payload"]
 
     try:
-        # Step 2.5: Discogs canonical-artist / ANV exact match (and canonical artist swap)
-        has_title_hit = any(_title_matches_track(title, _track_title(h)) for h in (exact_hits or ()))
-        has_cached_release = bool(meta_discogs_release_id or meta_discogs_url)
-        if has_title_hit or has_cached_release or not effective_label:
-            payload, _ = load_release_payload(allow_search=has_title_hit or not effective_label)
-            if payload:
-                canonical_pairs = _canonical_release_matches(payload, artist, title, label=effective_label)
-                for canon_artist, canon_title in canonical_pairs:
-                    hit = next(
-                        (
-                            h for h in (exact_hits or ())
-                            if track_recording_matches(canon_artist, canon_title, h.artist, _track_title(h))
-                        ),
-                        None,
-                    )
-                    if hit is not None:
-                        return [hit], "exact"
-                    if (
-                        (_norm_artist(canon_artist), _strip_title_feat(canon_title))
-                        != (_norm_artist(artist), _strip_title_feat(title))
-                        and budget.remaining > 0
-                    ):
-                        matched, _ = _move_exact_with_hits(canon_artist, canon_title, client, budget)
-                        if matched:
-                            return matched, "exact"
-                for canon_artist, _ in canonical_pairs:
-                    if _norm_artist(canon_artist) != _norm_artist(artist) and budget.remaining > 0:
-                        artist_tracks = [
-                            h for h in _move_search(canon_artist, client, budget=budget, limit=100)
-                            if _norm_artist(h.artist) == _norm_artist(canon_artist)
-                        ][:2]
-                        if artist_tracks:
-                            return artist_tracks, "substituted"
-                        break
+        canonical_pairs = ctx["canonical_pairs"]
+        if canonical_pairs is None:
+            has_title_hit = any(_title_matches_track(title, _track_title(h)) for h in (exact_hits or ()))
+            has_cached_release = bool(ctx["meta_discogs_release_id"] or ctx["meta_discogs_url"])
+            if has_title_hit or has_cached_release or not effective_label:
+                payload, _ = load_release_payload(allow_search=has_title_hit or not effective_label)
+                if payload:
+                    canonical_pairs = _canonical_release_matches(payload, artist, title)
+                    ctx["canonical_pairs"] = canonical_pairs
+                    for canon_artist, canon_title in canonical_pairs:
+                        hit = next(
+                            (
+                                h for h in (exact_hits or ())
+                                if track_recording_matches(canon_artist, canon_title, h.artist, _track_title(h))
+                            ),
+                            None,
+                        )
+                        if hit is not None:
+                            return [hit], "exact"
+                        if (
+                            (_norm_artist(canon_artist), _strip_title_feat(canon_title))
+                            != (_norm_artist(artist), _strip_title_feat(title))
+                            and budget.remaining > 0
+                        ):
+                            matched, _ = _move_exact_with_hits(canon_artist, canon_title, client, budget)
+                            if matched:
+                                return matched, "exact"
+        for canon_artist, _ in (canonical_pairs or ()):
+            if _norm_artist_match(canon_artist) != _norm_artist_match(artist) and budget.remaining > 0:
+                artist_tracks = [
+                    h for h in _move_search(canon_artist, client, budget=budget, limit=100)
+                    if _norm_artist_match(h.artist) == _norm_artist_match(canon_artist)
+                ][:2]
+                if artist_tracks:
+                    return artist_tracks, "substituted"
+                break
 
         # Step 3: Label fallback
         label_name: str | None = effective_label
@@ -1527,9 +1753,14 @@ def _move_fallback_discogs(
         payload, release_url = load_release_payload(allow_search=True)
         if not payload or not release_url:
             return [], "missing"
-        seed_track = Track(id=point.cosine_id or "", name=title, artist=artist, track=title)
+        canonical_artist = (canonical_pairs[0][0] if canonical_pairs else artist)
+        seed_track = Track(id=point.cosine_id or "", name=title, artist=canonical_artist, track=title)
         facts = parse_release_facts(payload, release_url=release_url, track=seed_track)
-        candidates = _rank_credit_candidates(facts, artist)[:CREDIT_FALLBACK_MAX_CANDIDATES]
+        candidates = _rank_credit_candidates(facts, artist)
+        if _norm_artist(canonical_artist) != _norm_artist(artist):
+            canon_norm = _norm_artist(canonical_artist)
+            candidates = [c for c in candidates if _norm_artist(c[1]) != canon_norm]
+        candidates = candidates[:CREDIT_FALLBACK_MAX_CANDIDATES]
         for person_id, person_name, role_text in candidates:
             budget.check_cancelled()
             if budget.remaining <= 0:
@@ -1564,7 +1795,8 @@ def _move_point(point: Point, move: MoveKind, client: CosineClient,
                 discogs_client: httpx.Client | None, notes: list[dict],
                 budget: _MoveCosineBudget, *,
                 library_meta: LibraryMeta | None = None,
-                fallback: dict[str, Any] | None = None) -> Iterator[tuple[list[Track], str, int]]:
+                fallback: dict[str, Any] | None = None,
+                acoustic_proxy_lookup: AcousticProxyLookup | None = None) -> Iterator[tuple[list[Track], str, int]]:
     budget.check_cancelled()
     # Saved ids and cosine track links use similar, outside the lookup budget.
     if (budget.remaining <= 0 and move != "these" and not point.cosine_id
@@ -1643,6 +1875,18 @@ def _move_point(point: Point, move: MoveKind, client: CosineClient,
         if tracks:
             yield tracks, "exact", 1
             return
+        # Precedence 1b: Bounded Discogs canonical ANV exact match BEFORE any substitution.
+        discogs_ctx: dict[str, Any] | None = None
+        if discogs_client is not None and budget.remaining > 0:
+            discogs_ctx = _make_discogs_fallback_ctx(
+                point, artist, title, discogs_client, budget, library_meta=library_meta
+            )
+            canon_exact = _move_canonical_exact_discogs(
+                artist, title, client, budget, ctx=discogs_ctx, exact_hits=exact_hits
+            )
+            if canon_exact:
+                yield canon_exact, "exact", 1
+                return
         # Bare text may name an album; an explicit track keeps its track meaning.
         ambiguous_text = point.kind == "track" and not any((point.library_id, point.cosine_id,
                          point.track_key, point.url, point.artist, point.title, point.video_id))
@@ -1651,8 +1895,9 @@ def _move_point(point: Point, move: MoveKind, client: CosineClient,
                 yield tracks, "exact" if tracks else "missing", total if tracks else 0
             if tracks:
                 return
+        # Precedence 2: Stage B (same-artist, then Discogs label/credit fallbacks) BEFORE acoustic proxies.
         tracks = [hit for hit in _move_search(artist, client, budget=budget, limit=100)
-                  if _norm_artist(hit.artist) == _norm_artist(artist)][:2]
+                  if _norm_artist_match(hit.artist) == _norm_artist_match(artist)][:2]
         if tracks:
             yield tracks, "substituted", len(tracks)
             return
@@ -1660,9 +1905,33 @@ def _move_point(point: Point, move: MoveKind, client: CosineClient,
             tracks, state = _move_fallback_discogs(
                 point, artist, title, client, discogs_client, budget,
                 library_meta=library_meta, fallback=fallback, exact_hits=exact_hits,
+                ctx=discogs_ctx,
             )
             if tracks:
                 yield tracks, state, 1 if state == "exact" else len(tracks)
+                return
+        # Precedence 3: Acoustic proxies for unindexed library seeds only when Stage B finds nothing.
+        if point.library_id is not None and acoustic_proxy_lookup is not None:
+            proxy_result = acoustic_proxy_lookup(point.library_id)
+            if proxy_result is not None and not proxy_result.pool_too_small and proxy_result.proxies:
+                proxy_tracks = [
+                    Track(
+                        id=proxy.cosine_id,
+                        name=proxy.title,
+                        artist=proxy.artist,
+                        track=proxy.title,
+                        video_id=proxy.video_id,
+                        score=proxy.raw_sim,
+                    )
+                    for proxy in proxy_result.proxies
+                ]
+                if fallback is not None:
+                    fallback.update({
+                        "strategy": "acoustic",
+                        "proxies": proxy_result.proxies,
+                        "result": proxy_result,
+                    })
+                yield proxy_tracks, "substituted", len(proxy_tracks)
                 return
         yield [], "missing", 0
         return
@@ -1679,7 +1948,8 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
                          discogs_client: httpx.Client | None, seed_budget: int = 10,
                          cosine_budget: int = 60,
                          cancelled: Callable[[], bool] | None = None,
-                         library_meta: LibraryMeta | None = None) -> Resolution:
+                         library_meta: LibraryMeta | None = None,
+                         acoustic_proxy_lookup: AcousticProxyLookup | None = None) -> Resolution:
     """Resolve GUI chips in turns, then select recordings in round-robin order.
 
     Keeps arrive as the server's newest-first, validated snapshot. Requested
@@ -1717,20 +1987,20 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
         notes.append(_move_note("S-N-KEEPS-CAP", {"k": len(points)},
                                 f"Using your 10 most recent keeps of {len(points)}."))
         points = points[:10]
-    groups = [[] for _ in points]
+    raw_groups: list[list[Track]] = [[] for _ in points]
     totals = [0 for _ in points]
     fallbacks: list[dict[str, Any]] = [{} for _ in points]
-    owners = {}
     pending = []
     for index, point in enumerate(points):
         point.resolution = "unavailable"
         pending.append((index, _move_point(
             point, move, client, discogs_client, notes, budget,
             library_meta=library_meta, fallback=fallbacks[index],
+            acoustic_proxy_lookup=acoustic_proxy_lookup,
         )))
     first_turn = True
     verified = 0
-    duplicates = set()
+    seen_unique: set[tuple[str, str]] = set()
     while pending and (first_turn or verified < seed_budget):
         following = []
         for index, turns in pending:
@@ -1748,24 +2018,61 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
             point.resolution = state
             totals[index] = total
             following.append((index, turns))
+            existing_ids = {t.id for t in raw_groups[index]}
             for track in tracks:
-                key = track_key(track)
-                identifiers = [("id", track.id)] + ([("key", key)] if key != "|" else [])
-                if track.video_id:
-                    identifiers.append(("video", track.video_id))
-                owner = next((owners[identifier] for identifier in identifiers if identifier in owners), None)
-                if owner is not None:
-                    duplicate = (point.point_id, track.id)
-                    if owner != point.point_id and duplicate not in duplicates:
-                        duplicates.add(duplicate)
-                        notes.append(_move_note("S-N-DUP", {"Artist - Title": track_label(track)},
-                                     f"'{track_label(track)}' is in more than one of your seeds; it counts once."))
-                    continue
-                owners.update(dict.fromkeys(identifiers, point.point_id))
-                groups[index].append(track)
-                verified += 1
+                if track.id not in existing_ids:
+                    raw_groups[index].append(track)
+                    existing_ids.add(track.id)
+                    tkey = track_key(track)
+                    ids_for_track = [("id", track.id)] + ([("key", tkey)] if tkey != "|" else [])
+                    if track.video_id:
+                        ids_for_track.append(("video", track.video_id))
+                    if not any(ident in seen_unique for ident in ids_for_track):
+                        seen_unique.update(ids_for_track)
+                        verified += 1
         first_turn = False
         pending = following if budget.remaining > 0 or move == "these" else []
+
+    # Compute batch collapse from pre-dedup acoustic proxy results so shared sole proxies still trigger warnings.
+    acoustic_results_by_seed: dict[str, Any] = {}
+    for index, point in enumerate(points):
+        fb = fallbacks[index]
+        if point.resolution == "substituted" and fb.get("strategy") == "acoustic" and fb.get("result") is not None:
+            acoustic_results_by_seed[point.point_id] = fb["result"]
+    collapse_warning: str | None = None
+    if len(acoustic_results_by_seed) >= 2:
+        from .embeddings import check_batch_collapse
+
+        collapse_report = check_batch_collapse(acoustic_results_by_seed)
+        if collapse_report.collapsed and collapse_report.warning:
+            collapse_warning = collapse_report.warning
+
+    # Deduplicate across origins with exact origins taking ownership priority over substitutions.
+    groups: list[list[Track]] = [[] for _ in points]
+    owners: dict[tuple[str, str], str] = {}
+    duplicates: set[tuple[str, str]] = set()
+    priority_order = [
+        *[i for i, p in enumerate(points) if p.resolution == "exact"],
+        *[i for i, p in enumerate(points) if p.resolution != "exact"],
+    ]
+    for index in priority_order:
+        point = points[index]
+        for track in raw_groups[index]:
+            key = track_key(track)
+            identifiers = [("id", track.id)] + ([("key", key)] if key != "|" else [])
+            if track.video_id:
+                identifiers.append(("video", track.video_id))
+            owner = next((owners[identifier] for identifier in identifiers if identifier in owners), None)
+            if owner is not None:
+                duplicate = (point.point_id, track.id)
+                if owner != point.point_id and duplicate not in duplicates:
+                    duplicates.add(duplicate)
+                    notes.append(_move_note("S-N-DUP", {"Artist - Title": track_label(track)},
+                                 f"'{track_label(track)}' is in more than one of your seeds; it counts once."))
+                continue
+            owners.update(dict.fromkeys(identifiers, point.point_id))
+            groups[index].append(track)
+
     selected = [[] for _ in points]
     resolved = []
     seed_to_origin = {}
@@ -1775,6 +2082,10 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
                 resolved.append(track)
                 selected[index].append(track)
                 seed_to_origin[track.id] = points[index].point_id
+    seed_priors: dict[str, float] = {}
+    acoustic_origins: dict[str, dict[str, Any]] = {}
+    collapse_note_emitted = False
+
     for index, point in enumerate(points):
         tracks = selected[index]
         point.resolved_tracks = [ResolvedTrack(cosine_id=track.id, track_key=track_key(track),
@@ -1786,7 +2097,44 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
             noun = "track" if len(tracks) == 1 else "tracks"
             t_params = {f"t{i+1}": _track_title(track) for i, track in enumerate(tracks)}
             fb = fallbacks[index]
-            if fb.get("strategy") == "label":
+            if fb.get("strategy") == "acoustic":
+                proxies = fb.get("proxies") or []
+                proxy_by_id = {proxy.cosine_id: proxy for proxy in proxies}
+                proxy_sims: dict[str, float] = {}
+                for track in tracks:
+                    pm = proxy_by_id.get(track.id)
+                    sim_val = float(pm.raw_sim) if pm is not None else float(track.score or 1.0)
+                    seed_priors[track.id] = max(0.05, sim_val)
+                    proxy_sims[track.id] = sim_val
+                top_proxy_sim = max(proxy_sims.values(), default=0.0)
+                acoustic_origins[point.point_id] = {
+                    "library_id": point.library_id,
+                    "seed_name": point.name,
+                    "proxy_sim": top_proxy_sim,
+                    "proxy_sims": proxy_sims,
+                }
+                proxies_text = ", ".join(f"{track.artist} - {_track_title(track)}" for track in tracks)
+                p_params = {f"p{i+1}": f"{track.artist} - {_track_title(track)}" for i, track in enumerate(tracks)}
+                warn_parts: list[str] = []
+                proxy_res = fb.get("result")
+                if proxy_res is not None and getattr(proxy_res, "flat_margin", False):
+                    warn_parts.extend(getattr(proxy_res, "warnings", []) or [])
+                if collapse_warning:
+                    warn_parts.append(collapse_warning)
+                    collapse_note_emitted = True
+                warning_text = " ".join(warn_parts)
+                params = {
+                    "seed": point.name, "n": len(tracks), "proxies": proxies_text,
+                    "titles": titles, "library": bool(point.library_id),
+                    "warning": warning_text, **p_params, **t_params,
+                }
+                base_msg = (
+                    f"Your file '{point.name}' isn't on cosine.club. "
+                    f"Acoustically closest to {proxies_text} — digging from those."
+                )
+                msg = f"{base_msg} {warning_text}" if warning_text else base_msg
+                notes.append(_move_note("S-N-SWAP-ACOUSTIC", params, msg))
+            elif fb.get("strategy") == "label":
                 orig_artist = point.artist or (_parse_artist_title(point.name) or (point.name, ""))[0]
                 label_name = fb["label"]
                 params = {
@@ -1819,6 +2167,14 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
                 notes.append(_move_note("S-N-SWAP-FILE" if point.library_id else "S-N-SWAP-TEXT", params,
                              f"{prefix}'{point.name}' isn't on cosine.club. Using {len(tracks)} indexed "
                              f"{artist} {noun} instead: {titles}."))
+            if fb.get("strategy") != "acoustic" and point.library_id is not None:
+                acoustic_origins[point.point_id] = {
+                    "library_id": point.library_id,
+                    "seed_name": point.name,
+                    "proxy_sim": None,
+                    "proxy_sims": None,
+                    "strategy": fb.get("strategy") or "artist",
+                }
         album = (point.kind == "album" or
                  (point.kind == "track" and point.resolution == "exact" and totals[index] > 1
                   and (point.title or _parse_artist_title(point.name))) or
@@ -1830,6 +2186,8 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
         if move == "seed" and point.resolution == "missing" and not any(note["code"] == "S-PICK-ARTIST" for note in notes):
             notes.append(_move_note("S-N-DROPPED", {"seed": point.name},
                          f"'{point.name}' isn't on cosine.club and has no stand-in, so this step uses your other seeds."))
+    if collapse_warning and not collapse_note_emitted:
+        notes.append(_move_note("S-N-ACOUSTIC-COLLAPSE", {"warning": collapse_warning}, collapse_warning))
     exact = sum(point.resolution == "exact" for point in points)
     if resolved and len(points) > 1 and exact < len(points):
         notes.insert(0, _move_note("S-N-PARTIAL", {"k": exact, "n": len(points)},
@@ -1851,4 +2209,11 @@ def resolve_move_origins(origins: list[Point], move: MoveKind, *, client: Cosine
             alternative = "sounds like this track" if move == "artist" else "sounds like its artist"
             notes.append(_move_note("S-E-EMPTY", {"alt 1": alternative, "alt 2": "go one step further"},
                          f"Nothing came back for this move. Try {alternative}, or go one step further."))
-    return Resolution(origins=points, resolved_tracks=resolved, seed_to_origin=seed_to_origin, notes=notes)
+    return Resolution(
+        origins=points,
+        resolved_tracks=resolved,
+        seed_to_origin=seed_to_origin,
+        notes=notes,
+        seed_priors=seed_priors,
+        acoustic_origins=acoustic_origins,
+    )

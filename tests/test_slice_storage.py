@@ -21,7 +21,8 @@ from fixtures.pre_relaunch_db import build_pre_relaunch_db
 
 SLICE_TABLES = {"digs", "steps", "step_picks", "step_hubs", "judgments", "heard",
                 "slice_jobs", "slice_events", "judgment_controls",
-                "keep_neighbor_fetches", "keep_neighbors", "feed_runs", "feed_run_tracks"}
+                "keep_neighbor_fetches", "keep_neighbors", "feed_runs", "feed_run_tracks",
+                "track_embeddings", "ambient_landmarks"}
 
 
 @contextmanager

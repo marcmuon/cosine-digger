@@ -134,6 +134,9 @@ export const strings = Object.freeze({
   "S-N-SWAP-TEXT": "'{seed}' isn't on cosine.club. Using {n} indexed {Artist} tracks instead: {titles}.",
   "S-N-SWAP-LABEL": "Your file '{seed}' and {Artist} aren't on cosine.club. Using {n} indexed tracks from its label, {Label}: {titles}.",
   "S-N-SWAP-CREDIT": "Your file '{seed}' isn't on cosine.club. Using {n} indexed tracks credited to {Person} ({role}) from the same release: {titles}.",
+  "S-N-SWAP-ACOUSTIC": "Your file '{seed}' isn't on cosine.club. Acoustically closest to {proxies} — digging from those.{warning_suffix}",
+  "S-N-ACOUSTIC-DRIFT": "Proxy sim {proxy_sim} → direct seed match {direct_sim}: cosine.club's catalog may be thin for this sound.",
+  "S-N-ACOUSTIC-COLLAPSE": "{warning}",
   "S-N-CLOSEST": "'{seed}' matched '{Artist - Title}', the closest version on cosine.club.",
   "S-N-DROPPED": "'{seed}' isn't on cosine.club and has no stand-in, so this step uses your other seeds.",
   "S-N-UNCHECKED": "'{seed}' wasn't checked: this step used all its cosine.club lookups on your other seeds.",
@@ -229,6 +232,7 @@ export const strings = Object.freeze({
   "S-INS-WHY-1": "{Sentence}. Rank {r} of {c}.",
   "S-INS-WHY-N": "Close to {k} of your {n} seeds, by cosine.club similarity: {scores}. Rank {r} of {c}.",
   "S-INS-WHY-FURTHER": "One step further: sounds like {subject}, which is on {k} picks above.",
+  "S-INS-WHY-AUDIO": "Re-ranked by audio match to your file ({model}: {sim}).",
   "S-INS-ALSO-H": "Also in",
   "S-INS-ALSO-ROW": "Step {n} · {sentence} · rank {r}",
   "S-INS-HEARD": "Heard in step {n} at {HH:MM}",
@@ -615,6 +619,9 @@ export function text(id, params = {}) {
       break;
     case 'S-N-SWAP-CREDIT-1':
       if (values.library === false) template = template.replace(/^Your file /, '');
+      break;
+    case 'S-N-SWAP-ACOUSTIC':
+      values.warning_suffix = values.warning ? ' ' + values.warning : '';
       break;
     case 'S-N-LABEL-FEW':
       if (Number(values.m) === 1) template = 'Only {m} of the newest releases on {Label} is on cosine.club, so this step leans on it.';

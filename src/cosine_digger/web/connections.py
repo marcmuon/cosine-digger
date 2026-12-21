@@ -99,4 +99,6 @@ def check(name: str, value: str | None, *, offline: bool = False) -> Check:
         return Check("malformed")
     if not key:
         return Check("missing")
+    if name not in CHECKS:
+        return Check("connected")
     return Check("connected") if offline else CHECKS[name](key)

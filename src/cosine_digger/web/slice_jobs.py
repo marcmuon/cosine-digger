@@ -105,12 +105,13 @@ class _Worker:
 
 class SliceRuntime:
     def __init__(self, *, get_config, client_factory, redact, discogs_client_factory=None,
-                 key_result=lambda token, state: None):
+                 key_result=lambda token, state: None, allow_live_audio=None):
         self.get_config = get_config
         self.client_factory = client_factory  # client_factory(config): a cosine.club client with that config's key
         self.redact = redact
         self.discogs_client_factory = discogs_client_factory
         self.key_result = key_result  # tells Setup and the key screen that cosine.club refused the key in use
+        self._allow_live_audio = allow_live_audio if allow_live_audio is not None else (lambda: False)
         self._admission = threading.RLock()
         self._wake = threading.Condition()
         self._revision = 0
@@ -437,6 +438,47 @@ class SliceRuntime:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def _acoustic_proxy_lookup(self, library_id: int):
+        from .. import embeddings
+
+        return embeddings.make_acoustic_proxy_lookup(self._db_path)(library_id)
+
+    def _acoustic_reranker(self, *, cfg=None, worker=None, cancelled=None):
+        from .. import embeddings
+
+        live_ok = bool(self._allow_live_audio()) and (
+            embeddings.has_mert_extra() or embeddings.has_audio_extra()
+        )
+        on_progress = None
+        if live_ok and worker is not None:
+            def _emit_progress(msg: str) -> None:
+                if not worker.cancelled.is_set():
+                    self._emit(
+                        worker,
+                        "note",
+                        {
+                            "code": "S-P-AUDIO",
+                            "phase": "near",
+                            "params": {},
+                            "message": msg,
+                            "progress": {"audio": msg},
+                        },
+                    )
+            on_progress = _emit_progress
+
+        return embeddings.make_hop2_reranker(
+            self._db_path,
+            model_id=embeddings.DEFAULT_MODEL_ID,
+            hop2_model_id=embeddings.MERT_MODEL_ID,
+            allow_live_previews=live_ok,
+            max_live_lookups=20,
+            concurrency=8,
+            plex_url=getattr(cfg, "plex_url", None) if cfg is not None else None,
+            plex_token=getattr(cfg, "plex_token", None) if cfg is not None else None,
+            on_progress=on_progress,
+            cancelled=cancelled,
+        )
+
     def _hubs(self, worker, step_id):
         snapshot = self._snapshot(step_id)
         existing = {hub["hub_key"]: hub for hub in snapshot["hubs"]}
@@ -513,7 +555,11 @@ class SliceRuntime:
                 else:
                     events = iter(_run_move(origins, step["move"], step["further"], client=move_client,
                                             discogs_client=metadata, exclusions=exclusions,
-                                            cancelled=worker.cancelled.is_set, library_meta=self._library_meta))
+                                            cancelled=worker.cancelled.is_set, library_meta=self._library_meta,
+                                            acoustic_proxy_lookup=self._acoustic_proxy_lookup,
+                                            acoustic_rerank=self._acoustic_reranker(
+                                                cfg=cfg, worker=worker, cancelled=worker.cancelled.is_set
+                                            )))
                 if hasattr(events, "close"):
                     stack.callback(events.close)
                 for event in events:

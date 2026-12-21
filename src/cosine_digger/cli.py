@@ -208,20 +208,33 @@ def dig(
     if json_output:
         console.stderr = True
     try:
-        with CosineClient() as client:
+        from contextlib import ExitStack
+        from .chain import make_rate_limited_client
+
+        cfg = load_config()
+        with ExitStack() as stack:
+            client = stack.enter_context(CosineClient())
+            dg_client = None
+            if cfg.discogs_token:
+                try:
+                    dg_client, _ = make_rate_limited_client(budget=40, token=cfg.discogs_token)
+                    stack.callback(dg_client.close)
+                except (DiscogsError, ValueError):
+                    dg_client = None
             resolved_seeds: list[Track] = []
             skipped_seeds: list[str] = []
 
-            # When multiple Discogs releases are provided, limit tracks per release
-            # so each release gets proportional representation instead of one album
-            # dominating the seed set. Target ~10 total seeds across all releases.
-            discogs_seed_count = sum(1 for s in seeds if "discogs.com" in s.lower())
+            # Fair share per release so one album doesn't crowd out other seeds.
+            discogs_seed_count = sum(1 for s in seeds if _seeds._is_discogs_url(s))
             effective_max_per_release = max_per_release
             if discogs_seed_count > 1:
                 effective_max_per_release = min(max_per_release, max(1, 10 // discogs_seed_count))
 
             for seed in seeds:
-                tracks = resolve_seed(seed, client, max_per_release=effective_max_per_release)
+                tracks = resolve_seed(
+                    seed, client, max_per_release=effective_max_per_release,
+                    discogs_client=dg_client,
+                )
                 if not tracks:
                     skipped_seeds.append(seed)
                     console.print(f"[yellow]Seed not found in cosine.club index: {seed} (skipped)[/]")
@@ -1331,11 +1344,23 @@ def chain_dig_cmd(
     followed_branch_values: set[tuple[int, str, str]] = set()
 
     try:
-        with CosineClient() as client:
+        from contextlib import ExitStack
+        from .chain import make_rate_limited_client
+
+        cfg = load_config()
+        with ExitStack() as stack:
+            client = stack.enter_context(CosineClient())
+            dg_client = None
+            if cfg.discogs_token:
+                try:
+                    dg_client, _ = make_rate_limited_client(budget=40, token=cfg.discogs_token)
+                    stack.callback(dg_client.close)
+                except (DiscogsError, ValueError):
+                    dg_client = None
             # Resolve seeds
             resolved_seeds: list[Track] = []
             for seed in seeds:
-                tracks = resolve_seed(seed, client)
+                tracks = resolve_seed(seed, client, discogs_client=dg_client)
                 if not tracks:
                     console.print(f"[yellow]Seed not found: {seed} (skipped)[/]")
                     continue

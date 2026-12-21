@@ -343,6 +343,8 @@ def run_move(
     near_limit: int = 25, further_limit: int = 25, branch_limit: int = 3,
     cancelled: Callable[[], bool] | None = None,
     library_meta: Callable[[int], dict[str, Any] | None] | None = None,
+    acoustic_proxy_lookup: Callable[[int], Any | None] | None = None,
+    acoustic_rerank: Callable[[Any, list[Any]], tuple[list[Any], list[dict]]] | None = None,
 ) -> Iterator[MoveEvent]:
     """Resolve and stream admitted GUI picks, without database or export writes.
 
@@ -363,6 +365,7 @@ def run_move(
     resolution = _seeds.resolve_move_origins(
         origins, move, client=client, discogs_client=discogs_client, seed_budget=seed_budget,
         cancelled=is_cancelled, library_meta=library_meta,
+        acoustic_proxy_lookup=acoustic_proxy_lookup,
     )
     if is_cancelled():
         return
@@ -381,6 +384,7 @@ def run_move(
         resolution, client, discogs_client=discogs_client, exclusions=exclusions,
         further=further, near_limit=near_limit, further_limit=further_limit,
         branch_limit=branch_limit, cancelled=is_cancelled,
+        acoustic_rerank=acoustic_rerank,
     ):
         if is_cancelled():
             return

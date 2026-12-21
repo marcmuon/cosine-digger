@@ -108,9 +108,31 @@ def run_checks(cfg: AppConfig, *, offline: bool, fixture_mode: bool | None = Non
         except (sqlite3.Error, OSError):
             check("db", "fail", f"{cfg.db_path}; exists=true; user_version=unavailable (cannot read database)", "db_path")
 
+    from .. import embeddings as _emb
+
+    audio_info = _emb.audio_rerank_status(cfg.db_path)
+    if audio_info["mert_installed"]:
+        check(
+            "audio_rerank",
+            "ok",
+            f"MERT ready ({audio_info['embedded_library']} library, {audio_info['embedded_catalog']} catalog cached)",
+        )
+    elif audio_info["audio_installed"]:
+        check(
+            "audio_rerank",
+            "ok",
+            f"discogs-effnet ready ({audio_info['embedded_library']} library cached; install `uv sync --extra mert` for MERT)",
+        )
+    else:
+        check(
+            "audio_rerank",
+            "off",
+            "Optional: install `uv sync --extra mert` for audio re-ranking on unindexed tracks",
+        )
+
     public_config = {
         key: str(value) if isinstance(value, Path) else value
-        for key in ENV_VARS if key not in SECRET_FIELDS
+        for key in ENV_VARS if key not in SECRET_FIELDS and key != "plex_url"
         for value in (getattr(cfg, key),)
     }
     return {"checks": checks, "config": public_config}

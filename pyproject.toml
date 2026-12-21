@@ -38,6 +38,8 @@ Changelog = "https://github.com/marcmuon/cosine-digger/blob/main/CHANGELOG.md"
 cosine-digger = "cosine_digger.cli:app"
 
 [project.optional-dependencies]
+audio = ["numpy>=1.26", "onnxruntime>=1.18", "soundfile>=0.12"]
+mert = ["numpy>=1.26", "soundfile>=0.12", "torch>=2.2", "transformers>=4.40,<4.50", "nnAudio>=0.3.3"]
 browser = ["playwright>=1.47"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.17", "mypy>=2.4"]
 

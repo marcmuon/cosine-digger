@@ -303,9 +303,10 @@ def _keeps(conn, parent_id, scope):
 
 
 def install_slice(app, *, get_config, client_factory, redact, discogs_client_factory=None,
-                  key_result=lambda token, state: None) -> SliceRuntime:
+                  key_result=lambda token, state: None, allow_live_audio=None) -> SliceRuntime:
     runtime = SliceRuntime(get_config=get_config, client_factory=client_factory, redact=redact,
-                           discogs_client_factory=discogs_client_factory, key_result=key_result)
+                           discogs_client_factory=discogs_client_factory, key_result=key_result,
+                           allow_live_audio=allow_live_audio)
 
     def read(action):
         with closing(storage.connect(get_config().db_path)) as conn:
@@ -412,21 +413,26 @@ def install_slice(app, *, get_config, client_factory, redact, discogs_client_fac
                 notes.append(note)
         cosine_items = [item for item in items if item["library_id"] is None and item["cosine_id"]]
         indexed = {item["track_key"]: item for item in cosine_items}
+        cosine_by_id = {item["cosine_id"]: item for item in cosine_items}
         for item in items:
             if item["library_id"] is None:
                 continue
+            if item.get("indexed") is True and item.get("cosine_id"):
+                same = cosine_by_id.get(item["cosine_id"])
+                if same is not None and not item.get("video_id") and same.get("video_id"):
+                    item["video_id"] = same["video_id"]
+                continue
             match = indexed.get(item["track_key"])
             if match is None:
-                match = next(
-                    (
-                        candidate for candidate in cosine_items
-                        if seeds.track_recording_matches(
-                            item["artist"] or "", item["title"] or "",
-                            candidate["artist"] or "", candidate["title"] or "",
-                        )
-                    ),
-                    None,
-                )
+                relaxed = [
+                    candidate for candidate in cosine_items
+                    if seeds.track_recording_matches(
+                        item["artist"] or "", item["title"] or "",
+                        candidate["artist"] or "", candidate["title"] or "",
+                    )
+                ]
+                if len(relaxed) == 1:
+                    match = relaxed[0]
             if match is not None:
                 item.update(indexed=True, cosine_id=match["cosine_id"], video_id=match["video_id"])
         return redact({"query": query, "source": source, "items": items, "notes": notes, "more": False})

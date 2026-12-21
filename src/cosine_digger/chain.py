@@ -997,7 +997,8 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
                       discogs_client: httpx.Client | None, exclusions: Exclusions,
                       further: bool, near_limit: int = 25, further_limit: int = 25,
                       branch_limit: int = 3,
-                      cancelled: Callable[[], bool] | None = None) -> Iterator[MoveBatch]:
+                      cancelled: Callable[[], bool] | None = None,
+                      acoustic_rerank: Callable[[Resolution, list[MoveCandidate]], tuple[list[MoveCandidate], list[dict]]] | None = None) -> Iterator[MoveBatch]:
     """Yield a frozen, admitted near prefix before doing any further work.
 
     The caller owns both clients and completion/facts persistence. Cosine
@@ -1013,8 +1014,14 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
     cap = max(2, (near_limit + (further_limit if further else 0)) // 5)
     admission = _MoveAdmission(resolution, exclusions, cap)
     order = [point.point_id for point in resolution.origins]
-    near_candidates = fuse_move_tracks([track.id for track in resolution.resolved_tracks], client,
-        seed_to_origin=resolution.seed_to_origin, origin_order=order) if resolution.resolved_tracks else []
+    dropped_404: set[str] = set()
+    near_candidates = fuse_move_tracks(
+        [track.id for track in resolution.resolved_tracks], client,
+        seed_to_origin=resolution.seed_to_origin, origin_order=order,
+        seed_priors=resolution.seed_priors or None,
+        ignorable_404_seeds=set(resolution.seed_priors) if resolution.seed_priors else None,
+        dropped_404_seeds=dropped_404,
+    ) if resolution.resolved_tracks else []
     names = {point.point_id: point.name for point in resolution.origins}
     near_candidates = [candidate.model_copy(deep=True) for candidate in near_candidates]
     for candidate in near_candidates:
@@ -1023,10 +1030,46 @@ def iter_move_batches(resolution: Resolution, client: CosineClient, *,
         candidate.ranked = candidate.ranked.model_copy(update={"hop": 0, "via": "seed"})
         if discogs_client is None and candidate.facts is None:
             candidate.facts_state = "no_token"
+    near_notes: list[dict] = []
+    if resolution.acoustic_origins and near_candidates:
+        # Recompute each acoustic origin's proxy_sim strictly from surviving (non-404) proxies.
+        active_acoustic_origins: dict[str, dict[str, Any]] = {}
+        for oid, info in resolution.acoustic_origins.items():
+            raw_proxy_sims = info.get("proxy_sims")
+            if isinstance(raw_proxy_sims, dict) and raw_proxy_sims and dropped_404:
+                surviving = {pid: sim for pid, sim in raw_proxy_sims.items() if pid not in dropped_404}
+                if not surviving:
+                    continue
+                active_acoustic_origins[oid] = {
+                    **info,
+                    "proxy_sims": surviving,
+                    "proxy_sim": max(float(v) for v in surviving.values()),
+                }
+            else:
+                active_acoustic_origins[oid] = info
+        effective_resolution = (
+            resolution.model_copy(update={"acoustic_origins": active_acoustic_origins})
+            if dropped_404
+            else resolution
+        )
+        for candidate in near_candidates:
+            seed_scores = candidate.route.get("seed_scores") or {}
+            supported = [
+                oid for oid in active_acoustic_origins
+                if seed_scores.get(oid) is not None
+            ]
+            if not supported:
+                continue
+            best_oid = max(supported, key=lambda oid: float(seed_scores[oid]))
+            p_sim = active_acoustic_origins[best_oid].get("proxy_sim")
+            if p_sim is not None:
+                candidate.route["proxy_sim"] = round(float(p_sim), 4)
+        if acoustic_rerank is not None and active_acoustic_origins:
+            near_candidates, near_notes = acoustic_rerank(effective_resolution, near_candidates)
     if is_cancelled():
         return
     near = admission.admit(near_candidates, near_limit)
-    yield MoveBatch(hop=0, candidates=near, hidden=admission.take_hidden())
+    yield MoveBatch(hop=0, candidates=near, notes=near_notes, hidden=admission.take_hidden())
     if not further or is_cancelled():
         return
     batch = _expand_further_batch(

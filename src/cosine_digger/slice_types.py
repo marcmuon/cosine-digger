@@ -6,7 +6,7 @@ Legacy Track/RankedTrack/Pick serializers remain independent of these wrappers.
 from __future__ import annotations
 
 import math
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
@@ -110,6 +110,8 @@ class Resolution(SliceModel):
     resolved_tracks: list[Track]
     seed_to_origin: dict[str, str]
     notes: list[dict] = Field(default_factory=list)
+    seed_priors: dict[str, float] = Field(default_factory=dict)
+    acoustic_origins: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
 
 class StepIdentity(SliceModel):

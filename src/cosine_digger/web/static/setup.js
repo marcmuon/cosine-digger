@@ -18,7 +18,7 @@ const keyCards = {
 const formInputs = {discogs: 'set-discogs', exa: 'set-exa', yt: 'yt-headers'};
 const checkNames = {
   cosine_token: 'cosine.club key', discogs_token: 'Discogs token', exa_api_key: 'Exa key',
-  youtube_login: 'YouTube login', music_dir: 'Music folder', db: 'Taste database',
+  youtube_login: 'YouTube login', music_dir: 'Music folder', audio_rerank: 'Audio re-ranking', db: 'Taste database',
 };
 const optional = ['discogs_token', 'exa_api_key', 'youtube_login', 'music_dir'];
 const last4 = (key) => (key.hint || '').replace(/^…/, '');
@@ -394,6 +394,15 @@ export function mountSetup(root, {store, h, text}) {
   function renderSettings(settings) {
     if (!settings) return;
     show('music-state', 'muted', settings.music_dir ? '' : text('S-SET-MUSIC-NONE'));
+    if (find('audio-state') && settings.audio) {
+      const a = settings.audio;
+      const msg = a.active_model === 'mert'
+        ? `Audio re-ranking active (MERT) · ${a.embedded_library} library track${a.embedded_library === 1 ? '' : 's'} cached. New tracks embed automatically when you dig.`
+        : a.active_model === 'discogs-effnet'
+          ? `Audio re-ranking active (discogs-effnet) · ${a.embedded_library} cached. Install MERT (uv sync --extra mert) for stronger musical character matching.`
+          : 'Optional: install audio re-ranking (uv sync --extra mert) so missing library tracks are re-ranked by sound, not just artist or label.';
+      show('audio-state', a.active_model ? 'ok' : 'muted', msg);
+    }
     const signature = JSON.stringify([folder, ...fields].map(([key]) => settings[key]));
     if (signature === settingsSignature) return;
     settingsSignature = signature;

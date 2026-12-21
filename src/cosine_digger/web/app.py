@@ -218,10 +218,28 @@ def create_app(
         if fixtures is not None:
             client_factory, discogs_client_factory = fixtures.cosine_client, fixtures.discogs_client
         runtime.startup()
+        startup_scan_thread: threading.Thread | None = None
+        startup_stop = threading.Event()
         try:
             if scheduler:
                 loop = schedule.SchedulerLoop(cfg, playlists.make_runner(cfg), cfg.db_path)
                 loop.start()
+            if fixtures is None and cfg.music_dir and cfg.music_dir.is_dir():
+                scan_dir = cfg.music_dir
+                scan_db = cfg.db_path
+
+                def _startup_scan() -> None:
+                    if startup_stop.is_set():
+                        return
+                    try:
+                        from ..taste import incremental_scan
+
+                        incremental_scan(scan_dir, scan_db, read_tags=True, cancelled=startup_stop.is_set)
+                    except Exception:
+                        logger.warning("Background startup library scan skipped", exc_info=True)
+
+                startup_scan_thread = threading.Thread(target=_startup_scan, name="digger-startup-scan", daemon=True)
+                startup_scan_thread.start()
             if announce is not None:
                 host, port, on_ready = announce
                 threading.Thread(
@@ -233,9 +251,12 @@ def create_app(
                 ).start()
             yield
         finally:
+            startup_stop.set()
             announced.set()
             identity.stopping()
             try:
+                if startup_scan_thread is not None and startup_scan_thread.is_alive():
+                    await asyncio.to_thread(startup_scan_thread.join)
                 if loop is not None:
                     await asyncio.to_thread(loop.stop)
                 # Every running job finishes first: an export stopped between
@@ -498,6 +519,7 @@ def create_app(
         discogs_client_factory=lambda **kwargs: (
             discogs_client_factory(**kwargs) if discogs_client_factory else chain.make_rate_limited_client(**kwargs)
         ),
+        allow_live_audio=lambda: fixtures is None,
     )
     app.state.slice_runtime = runtime
 
@@ -585,6 +607,10 @@ def create_app(
         }
         # Setup › About names the same folders `cosine-digger status` prints.
         result["data"] = {"home": str(config.home), "db": str(Path(config.db_path).expanduser().resolve())}
+        from .. import embeddings as _emb
+
+        result["audio"] = _emb.audio_rerank_status(config.db_path)
+        result["plex"] = {"url_set": bool(config.plex_url), "token_set": bool(config.plex_token)}
         result["has_digs"] = _has_digs()
         return result
 
@@ -921,14 +947,35 @@ def create_app(
             raise HTTPException(400, "Music directory must exist")
 
         def action(conn, emit):
+            from .. import embeddings as _emb
             from ..taste import incremental_scan
 
+            added_ids: list[int] = []
             added, total = incremental_scan(
                 path,
                 cfg.db_path,
                 read_tags=True,
                 on_progress=lambda count: emit("progress", {"message": f"Scanned {count} new files"}),
+                added_ids_out=added_ids,
             )
+            if added_ids and fixtures is None:
+                active_model = (
+                    _emb.MERT_MODEL_ID
+                    if _emb.has_mert_extra()
+                    else (_emb.DEFAULT_MODEL_ID if _emb.has_audio_extra() else None)
+                )
+                if active_model is not None:
+                    try:
+                        enc = _emb.get_cached_encoder(active_model, download=False)
+                    except Exception:
+                        enc = None
+                    if enc is not None:
+                        target_ids = added_ids[:50]
+                        emit("progress", {"message": f"Embedding {len(target_ids)} new track(s) ({active_model})..."})
+                        stats = _emb.scan_library_embeddings(conn, enc, track_ids=target_ids)
+                        embedded = int(stats.get("embedded", 0))
+                        if embedded:
+                            emit("progress", {"message": f"Embedded {embedded} new track(s)"})
             return {"added": added, "total": total}
 
         return start_job("scan", action)

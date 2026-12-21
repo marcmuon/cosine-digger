@@ -111,6 +111,11 @@ export function mountInspector(root, {store, h, text, safeUrl}) {
     const result = section('why', text('S-INS-WHY-H'), h('p', {}, wording));
     const scoreId = route.hop === 1 ? 'S-INS-SCORE-FURTHER' : 'S-INS-SCORE';
     result.append(h('p', {className: 'inspector-muted inspector-nearness'}, text(scoreId, {'0.79': scoreText(pick.score)})));
+    if (Number.isFinite(route.direct_audio_sim)) {
+      const modelLabel = route.hop2_model_id === 'mert' ? 'MERT' : (route.hop2_model_id || 'audio');
+      result.append(h('p', {className: 'inspector-muted inspector-audio-rerank'},
+        text('S-INS-WHY-AUDIO', {model: modelLabel, sim: scoreText(route.direct_audio_sim)})));
+    }
     if ((route.hop === 1 && (!step.context?.deepen || route.parent_pick_ranks?.length)) ||
         (origins.length > 1 && !origins.every(origin => close.includes(origin.point_id)))) {
       const list = h('dl', {className: 'inspector-scores'});

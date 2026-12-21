@@ -447,6 +447,32 @@ CREATE INDEX IF NOT EXISTS idx_feed_run_tracks_video ON feed_run_tracks(video_id
 """
 
 
+_AUDIO_EMBEDDINGS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS track_embeddings (
+  entity_kind TEXT NOT NULL CHECK(entity_kind IN ('library', 'landmark', 'catalog')),
+  entity_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  dim INTEGER NOT NULL CHECK(dim > 0),
+  vector BLOB NOT NULL,
+  audio_sha256 TEXT,
+  embedded_at TEXT NOT NULL,
+  PRIMARY KEY(entity_kind, entity_id, model_id)
+);
+CREATE INDEX IF NOT EXISTS idx_track_embeddings_model ON track_embeddings(model_id, entity_kind);
+
+CREATE TABLE IF NOT EXISTS ambient_landmarks (
+  cosine_id TEXT PRIMARY KEY,
+  artist TEXT NOT NULL,
+  title TEXT NOT NULL,
+  video_id TEXT,
+  preview_url TEXT,
+  source_seed TEXT,
+  style_bucket TEXT,
+  added_at TEXT NOT NULL
+);
+"""
+
+
 def _migration_v4(conn: sqlite3.Connection) -> None:
     _execute_schema(conn, _SLICE_SCHEMA)
 
@@ -455,7 +481,11 @@ def _migration_v5(conn: sqlite3.Connection) -> None:
     _execute_schema(conn, _DISCOVERY_UPGRADE_SCHEMA)
 
 
-_MIGRATIONS = (_migration_v1, _migration_v2, _migration_v3, _migration_v4, _migration_v5)
+def _migration_v6(conn: sqlite3.Connection) -> None:
+    _execute_schema(conn, _AUDIO_EMBEDDINGS_SCHEMA)
+
+
+_MIGRATIONS = (_migration_v1, _migration_v2, _migration_v3, _migration_v4, _migration_v5, _migration_v6)
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 

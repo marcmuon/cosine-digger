@@ -56,7 +56,21 @@ Run `cosine-digger start`. It opens Digger in your browser, at http://127.0.0.1:
 3. Press `Enter` to add the highlighted result as a chip. Add more seeds the same way, up to 10. `Backspace` in the empty box removes the last chip.
 4. Press `Enter` on the empty box, or **Dig from N tracks ▸**.
 
-If a seed isn't on cosine.club, step 1 uses indexed tracks by the same artist and says so. **Recent digs**, under the box, lists your five newest digs.
+If a seed isn't on cosine.club, Digger automatically falls back through the same artist (handling initials like `T M` vs `TM`), Discogs artist aliases, its label, and credited people — and says which fallback ran. **Recent digs**, under the box, lists your five newest digs.
+
+### Tracks not on cosine.club (optional audio re-ranking)
+
+Out of the box (with zero extra installs), Digger handles missing tracks using real artist, Discogs alias, label, and credit connections on cosine.club.
+
+If you point Digger at a local music folder in **Setup** (or configure `PLEX_URL` and `PLEX_TOKEN` for an existing Plex library), you can optionally turn on **MERT audio re-ranking** so fallback picks are ordered by how closely they match your actual file's musical character:
+
+```sh
+uv sync --locked --extra mert
+```
+
+- **No huge upfront scan needed:** When you dig from an unindexed track, Digger embeds that track on demand (strictly read-only, never touching your files or tags), fetches 30-second previews of the top candidates in memory, and caches only compact 3 KB vectors in your local database.
+- **Auto-updates as you buy music:** When a music folder is configured, Digger incrementally scans for new files on startup and before daily playlist runs.
+- **Last-resort acoustic bridge (advanced):** For artists missing from *both* cosine.club and Discogs, you can optionally build a broad stratified reference pool with `cosine-digger embed landmarks --stratified --target 2000`.
 
 ### Steps
 

@@ -52,7 +52,7 @@ def _service_env(cfg: AppConfig) -> dict[str, str]:
         "COSINE_DIGGER_DB": str(cfg.db_path.expanduser().resolve()),
     }
     for key, var in ENV_VARS.items():
-        if key in SECRET_FIELDS or key in ("home", "db_path", "host", "port") or cfg.sources.get(key) != "env":
+        if key in SECRET_FIELDS or key in ("home", "db_path", "host", "port", "plex_url") or cfg.sources.get(key) != "env":
             continue
         value = getattr(cfg, key)
         env[var] = str(value.expanduser().resolve()) if isinstance(value, Path) else str(value)

@@ -11,6 +11,7 @@ import re
 import tempfile
 from types import MappingProxyType
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
@@ -22,6 +23,8 @@ ENV_VARS = {
     "cosine_token": "COSINE_API_TOKEN",
     "discogs_token": "DISCOGS_TOKEN",
     "exa_api_key": "EXA_API_KEY",
+    "plex_url": "PLEX_URL",
+    "plex_token": "PLEX_TOKEN",
     "music_dir": "COSINE_DIGGER_MUSIC_DIR",
     "ytmusic_auth_path": "COSINE_DIGGER_YTMUSIC_AUTH",
     "youtube_target": "COSINE_DIGGER_YOUTUBE_TARGET",
@@ -35,14 +38,14 @@ ENV_VARS = {
     "host": "COSINE_DIGGER_HOST",
     "port": "COSINE_DIGGER_PORT",
 }
-SECRET_FIELDS = frozenset({"cosine_token", "discogs_token", "exa_api_key"})
+SECRET_FIELDS = frozenset({"cosine_token", "discogs_token", "exa_api_key", "plex_token"})
 SETTINGS_KEYS = ENV_VARS.keys() - {"home"}
 
 
 def helper_env() -> dict[str, str]:
     """Keep Digger credentials out of external programs without changing the server's environment."""
     env = os.environ.copy()
-    for key in SECRET_FIELDS:
+    for key in (*SECRET_FIELDS, "plex_url"):
         env.pop(ENV_VARS[key], None)
     return env
 
@@ -59,6 +62,29 @@ def scrub(text: str) -> str:
     """Blank anything shaped like a credential header, key=value or bearer token in a message."""
     text = _CREDENTIAL.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
     return _BEARER.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+
+
+def _validate_plex_url(value: str) -> str:
+    raw = value.strip().rstrip("/")
+    try:
+        parsed = urlparse(raw)
+        _ = parsed.port
+    except ValueError:
+        raise ValueError(
+            "PLEX_URL must be a plain http:// or https:// base URL without credentials, query, or fragment"
+        ) from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError(
+            "PLEX_URL must be a plain http:// or https:// base URL without credentials, query, or fragment"
+        )
+    return raw
 
 
 def usable_key(value: str | None, name: str) -> str | None:
@@ -78,6 +104,8 @@ class AppConfig:
     cosine_token: str | None = field(default=None, repr=False)
     discogs_token: str | None = field(default=None, repr=False)
     exa_api_key: str | None = field(default=None, repr=False)
+    plex_url: str | None = None
+    plex_token: str | None = field(default=None, repr=False)
     music_dir: Path | None = None
     ytmusic_auth_path: Path = Path("~/.cosine-digger/ytmusic_auth.json")
     youtube_target: YouTubeTarget = "youtube"
@@ -173,6 +201,8 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         "cosine_token": None,
         "discogs_token": None,
         "exa_api_key": None,
+        "plex_url": None,
+        "plex_token": None,
         "music_dir": None,
         "youtube_target": "youtube",
         "daily_time": "06:00",
@@ -207,6 +237,9 @@ def load_config(environ: Mapping[str, str] | None = None) -> AppConfig:
         sources["db_path"] = "legacy"
     for key in ("db_path", "ytmusic_auth_path"):
         values[key] = path(values[key])
+    values["plex_url"] = (
+        _validate_plex_url(str(values["plex_url"])) if values["plex_url"] and str(values["plex_url"]).strip() else None
+    )
     values["music_dir"] = path(values["music_dir"]) if values["music_dir"] else None
     for key in ("daily_size", "weekly_size", "port"):
         try:

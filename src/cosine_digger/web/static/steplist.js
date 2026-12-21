@@ -367,12 +367,14 @@ function mountList(root, {store, h, text, clock}, slim) {
       notes.replaceChildren(...warningNotes.map((note) => {
         let message;
         const params = {...note.params};
-        if (note.code?.startsWith('S-N-SWAP') && params.n > 3)
+        if (note.code === 'S-N-SWAP-ACOUSTIC' && params.n > 3 && params.p1)
+          params.proxies = `${[params.p1, params.p2, params.p3].join(', ')} and ${params.n - 3} more`;
+        else if (note.code?.startsWith('S-N-SWAP') && params.n > 3)
           params.titles = `${[params.t1, params.t2, params.t3].join(', ')} and ${params.n - 3} more`;
         if (Object.hasOwn(factsNotes, note.code)) message = text(factsNotes[note.code]);
         else try { message = text(note.code, params) || note.message; } catch { message = note.message; }
         const line = h('p', {className: 'steplist-note'}, '! ', message);
-        if (['S-N-SWAP-FILE', 'S-N-SWAP-LABEL', 'S-N-SWAP-CREDIT', 'S-N-NONE'].includes(note.code)) line.append(' ',
+        if (['S-N-SWAP-FILE', 'S-N-SWAP-LABEL', 'S-N-SWAP-CREDIT', 'S-N-SWAP-ACOUSTIC', 'S-N-NONE'].includes(note.code)) line.append(' ',
           button('seed', text('S-E-EMPTY-BTN-SEED'), {'data-seed': note.params?.seed}));
         return line;
       }), ...(hiddenLine ? [h('p', {className: 'steplist-hidden'}, hiddenLine)] : []));
@@ -391,7 +393,11 @@ function mountList(root, {store, h, text, clock}, slim) {
     ));
     const resolving = !complete && !isDeepen && ['label', 'artist', 'person'].includes(step.move) &&
       !step.note.some((note) => note.code === 'S-HDR-PROGRESS');
+    const audioProgress = !complete && !picks.length
+      ? (step.note || []).findLast((note) => note.code === 'S-P-AUDIO')?.message
+      : null;
     progressText.textContent = waiting ? text('S-HDR-WAITING') :
+      audioProgress ? audioProgress :
       resolving ? text('S-HDR-RESOLVING', {name: step.origins[0].name}) :
       inFurther ? (furtherPicks > 0 ? text('S-HDR-PROGRESS-DEEPEN', {i: furtherPicks, n: furtherTarget}) : text('S-HDR-PROGRESS-DEEPEN-WAIT')) :
       text('S-HDR-PROGRESS', {name: step.origins[0].name, i: picks.length, n: nearTarget, further: false});
