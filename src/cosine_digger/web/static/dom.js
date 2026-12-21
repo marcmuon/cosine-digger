@@ -199,7 +199,7 @@ export const strings = Object.freeze({
   "S-TR-KEPT-EMPTY": "Press K while a track plays to keep it",
   "S-TR-LEGEND": "▶ holds the playing track · ~ running",
   "S-TR-YT-SEND": "▶ Send to {yt}",
-  "S-TR-YT-SEND-TIP": "Make a private {service} playlist of this dig and open it in a new tab: every step's tracks in order, passes left out. It plays on when you switch tabs; Digger's player pauses.",
+  "S-TR-YT-SEND-TIP": "Make a private {service} playlist of this dig and open it in a new tab: every step's tracks in order, passes left out.",
   "S-TR-YT-TAB": "Sending to {service}…",
   "S-TR-YT-TAB-WAIT": "Making a private {service} playlist of your dig. It opens here when it's ready.",
   "S-TR-YT-SENDING": "Sending…",

@@ -86,7 +86,7 @@ A step is a snapshot. Open it again and you get the same picks in the same order
 - A new step never starts playing by itself. When a step ends, the player shows "Step N finished. Where next:" with up to three moves to try.
 - After 30 s of play a track is marked **heard**. Passed tracks are skipped.
 - Some videos refuse to play outside YouTube. The player says so, offers **Open in YouTube**, and skips after 2 s. The inspector always links the selected track: **Open in YouTube ↗**, or **Search YouTube ↗** when there's no video.
-- Playback pauses when you switch tabs or hide the window, and comes back paused after a reload. Press ▶ to go on.
+- Playback keeps going when you switch tabs or windows, and comes back paused after a reload. Press ▶ to go on.
 - To keep listening in another tab, press **▶ Send to YouTube** under the dig's name. Digger makes the dig a private YouTube playlist (every step's tracks in order, each once, passes left out) and opens it in a new tab. **Open in YouTube** opens it again; **Update** brings it up to date after new steps. Sending a dig never changes your Daily or Weekly.
 - If your browser blocks YouTube's cookies, YouTube can't see a Premium account, so ads may play.
 

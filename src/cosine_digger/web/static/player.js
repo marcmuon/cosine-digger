@@ -66,9 +66,6 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
       if (!matches(generation, value === 1)) return;
       const p = store.getState().player;
       if (p.state === 'refused' || !p.current.videoId) return;
-      if (value === 1 && document.hidden) {
-        yt.pauseVideo(); send(generation, 'paused', position); return;
-      }
       const type = {0: 'ended', 1: 'playing', 2: 'paused', 3: 'buffering', 5: 'cued'}[value];
       if (!type) return;
       // A late ENDED notification must agree with the current iframe state.
@@ -205,7 +202,6 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     }
     if (!['load', 'play'].includes(intent.type)) return;
     errorGeneration = -1;
-    if (document.hidden) { cueCurrent(); send(intent.generation, 'gesture'); return; }
     armLoadTimers(intent.generation);
     if (loadedGeneration !== intent.generation) {
       callbackGeneration = intent.generation; loadedGeneration = intent.generation;
@@ -388,14 +384,6 @@ export function mountPlayer(root, {store, clock, h, text, safeUrl}) {
     listen(script, 'error', offline);
     document.head.append(script);
   }
-  listen(document, 'visibilitychange', () => {
-    const p = store.getState().player;
-    if (!document.hidden || !p.current || p.state === 'idle' || p.state === 'refused') return;
-    clearLoadTimers();
-    if (previewAudio && previewGen === p.generation) previewAudio.pause();
-    else if (ready) yt.pauseVideo();
-    send(p.generation, 'paused', (ready || previewAudio) ? reading() : {});
-  });
   const unsubscribe = store.subscribe(render);
   render(store.getState());
   const ticker = clock.setInterval(() => {
