@@ -319,6 +319,27 @@ _ARTIST_PUNCTUATION = str.maketrans({
 
 
 _INITIAL_SEQ = re.compile(r"\b(?:[a-z]\.\s*)+[a-z]\.(?!\w)|\b(?!x\b)[a-z](?:\s+(?!x\b)[a-z])+\b")
+_COLLAB_SPLIT_RE = re.compile(r"\s+(?:&|and|feat\.?|ft\.?|featuring|with|vs\.?|x|\+)\s+|\s*/\s*", re.IGNORECASE)
+
+
+def _split_collab_artists(artist: str) -> list[str]:
+    """Split a collaboration artist string into distinct co-artist names, or [] if not a collab."""
+    raw = (artist or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in _COLLAB_SPLIT_RE.split(raw) if p and p.strip()]
+    if len(parts) < 2:
+        return []
+    full_norm = _norm_artist_match(raw)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for part in parts:
+        norm = _norm_artist_match(part)
+        if not norm or norm == full_norm or norm in seen:
+            continue
+        seen.add(norm)
+        unique.append(part)
+    return unique if len(unique) >= 2 else []
 
 
 def _fold_artist(name: str) -> str:
@@ -1315,7 +1336,7 @@ def _move_discography(point: Point, kind: str, client: CosineClient,
         raise ValueError(f"{kind} origins require a valid Discogs id")
     if kind == "label":
         person_page_error = None
-        releases = fetch_label_releases(resource_id, limit=20, client=discogs_client)
+        releases = fetch_label_releases(resource_id, limit=100, client=discogs_client)
     elif kind == "person":
         from .discogs import ArtistRelease
 
@@ -1355,10 +1376,19 @@ def _move_discography(point: Point, kind: str, client: CosineClient,
     if kind == "label":
         distinct = []
         release_ids = set()
+        release_keys: set[tuple[str, str]] = set()
         for release in releases:
-            if release.id not in release_ids:
-                distinct.append(release)
-                release_ids.add(release.id)
+            if release.id in release_ids:
+                continue
+            r_artist = _norm_artist(release.artist or "")
+            r_title = _fold(release.title or "")
+            r_key = (r_artist, r_title) if r_artist and r_title else None
+            if r_key is not None and r_key in release_keys:
+                continue
+            distinct.append(release)
+            release_ids.add(release.id)
+            if r_key is not None:
+                release_keys.add(r_key)
         releases = distinct[:20]
     resolved = []
     credits = []
@@ -1895,12 +1925,45 @@ def _move_point(point: Point, move: MoveKind, client: CosineClient,
                 yield tracks, "exact" if tracks else "missing", total if tracks else 0
             if tracks:
                 return
-        # Precedence 2: Stage B (same-artist, then Discogs label/credit fallbacks) BEFORE acoustic proxies.
-        tracks = [hit for hit in _move_search(artist, client, budget=budget, limit=100)
+        # Precedence 2: Stage B (same-artist, then collab co-artists, then Discogs label/credit) BEFORE acoustic proxies.
+        artist_hits = _move_search(artist, client, budget=budget, limit=100)
+        tracks = [hit for hit in artist_hits
                   if _norm_artist_match(hit.artist) == _norm_artist_match(artist)][:2]
         if tracks:
             yield tracks, "substituted", len(tracks)
             return
+        collab_parts = _split_collab_artists(artist)
+        if collab_parts:
+            collab_tracks: list[Track] = []
+            seen_ids: set[str] = set()
+            matched_parts: set[str] = set()
+            for part in collab_parts:
+                p_norm = _norm_artist_match(part)
+                for hit in artist_hits:
+                    if _norm_artist_match(hit.artist) == p_norm and hit.id not in seen_ids:
+                        collab_tracks.append(hit)
+                        seen_ids.add(hit.id)
+                        matched_parts.add(p_norm)
+                        if len(collab_tracks) >= 2:
+                            break
+                if len(collab_tracks) >= 2:
+                    break
+            if len(collab_tracks) < 2:
+                for part in collab_parts:
+                    p_norm = _norm_artist_match(part)
+                    if p_norm in matched_parts or budget.remaining <= 0:
+                        continue
+                    for hit in _move_search(part, client, budget=budget, limit=100):
+                        if _norm_artist_match(hit.artist) == p_norm and hit.id not in seen_ids:
+                            collab_tracks.append(hit)
+                            seen_ids.add(hit.id)
+                            if len(collab_tracks) >= 2:
+                                break
+                    if len(collab_tracks) >= 2:
+                        break
+            if collab_tracks:
+                yield collab_tracks[:2], "substituted", len(collab_tracks[:2])
+                return
         if discogs_client is not None and budget.remaining > 0:
             tracks, state = _move_fallback_discogs(
                 point, artist, title, client, discogs_client, budget,

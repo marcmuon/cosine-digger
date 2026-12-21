@@ -1348,3 +1348,92 @@ def test_incremental_plex_sync_and_multitoken_library_search(tmp_path):
 
         r3 = web.get("/api/search", params={"q": "Ultrafog - Iris", "source": "library"}).json()["items"]
         assert [i["name"] for i in r3] == ["Ultrafog - Iris"]
+
+
+def test_collab_artist_splitting_and_label_pressing_dedup():
+    import httpx
+    from cosine_digger import seeds
+    from cosine_digger.slice_types import Point
+
+    class _FakeCosine:
+        def lookup(self, url: str):
+            return []
+
+        def search(self, query: str, limit: int = 100):
+            q = query.lower()
+            if "multicast dynamics" in q:
+                return [
+                    Track(id="md-1", name="Scape", artist="Multicast Dynamics", track="Scape"),
+                    Track(id="md-2", name="Muodossa", artist="Multicast Dynamics", track="Muodossa"),
+                ]
+            if "above & beyond" in q:
+                return [
+                    Track(id="ab-1", name="Sun & Moon", artist="Above & Beyond", track="Sun & Moon"),
+                ]
+            if "older artist" in q or "older track" in q:
+                return [
+                    Track(id="old-1", name="Older Track", artist="Older Artist", track="Older Track"),
+                ]
+            return []
+
+    cc = _FakeCosine()
+    # 1. Collab falls back to indexed co-artist ("Multicast Dynamics") and emits S-N-SWAP-FILE
+    collab_pt = Point(
+        point_id="library:4962", kind="track", name="Multicast Dynamics & Sid Hille - Side A",
+        artist="Multicast Dynamics & Sid Hille", title="Side A", library_id=4962,
+    )
+    res = seeds.resolve_move_origins([collab_pt], "seed", client=cc, discogs_client=None)
+    assert res.origins[0].resolution == "substituted"
+    assert [t.id for t in res.resolved_tracks] == ["md-1", "md-2"]
+    assert any(n["code"] == "S-N-SWAP-FILE" and "Multicast Dynamics" in n["message"] for n in res.notes)
+
+    # 2. Exact duo ("Above & Beyond") uses duo directly without splitting
+    duo_pt = Point(
+        point_id="library:10", kind="track", name="Above & Beyond - Missing Cut",
+        artist="Above & Beyond", title="Missing Cut", library_id=10,
+    )
+    res_duo = seeds.resolve_move_origins([duo_pt], "seed", client=cc, discogs_client=None)
+    assert [t.id for t in res_duo.resolved_tracks] == ["ab-1"]
+
+    # 3. Label discography deduplicates multiple pressings of the same (artist, title)
+    release_fetches: list[str] = []
+
+    def discogs_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/labels/694039/releases":
+            return httpx.Response(200, json={
+                "pagination": {"pages": 1},
+                "releases": [
+                    {"id": 1001, "artist": "New Artist", "title": "2026 Album", "year": 2026},
+                    {"id": 1002, "artist": "New Artist", "title": "2026 Album", "year": 2026},
+                    {"id": 1003, "artist": "New Artist", "title": "2026 Album", "year": 2026},
+                    {"id": 1004, "artist": "New Artist", "title": "2026 Album", "year": 2026},
+                    {"id": 1005, "artist": "New Artist", "title": "2026 Album", "year": 2026},
+                    {"id": 2001, "artist": "Older Artist", "title": "2022 Album", "year": 2022},
+                ],
+            })
+        if req.url.path.startswith("/releases/"):
+            rid = req.url.path.rsplit("/", 1)[-1]
+            release_fetches.append(rid)
+            if rid == "2001":
+                return httpx.Response(200, json={
+                    "id": 2001,
+                    "artists": [{"name": "Older Artist"}],
+                    "tracklist": [{"position": "A1", "title": "Older Track", "type_": "track"}],
+                })
+            return httpx.Response(200, json={
+                "id": int(rid),
+                "artists": [{"name": "New Artist"}],
+                "tracklist": [{"position": "A1", "title": "Unindexed Cut", "type_": "track"}],
+            })
+        return httpx.Response(404)
+
+    dg = httpx.Client(transport=httpx.MockTransport(discogs_handler))
+    try:
+        lbl_pt = Point(point_id="label:694039", kind="label", name="Astral Industries", discogs_id="694039")
+        budget = seeds._MoveCosineBudget(limit=25)
+        lbl_tracks = seeds._move_discography(lbl_pt, "label", cc, dg, [], budget, max_tracks=3, emit_notes=False)
+        assert [t.id for t in lbl_tracks] == ["old-1"]
+        # Only 1 pressing of "New Artist - 2026 Album" fetched instead of all 5!
+        assert len(release_fetches) == 2
+    finally:
+        dg.close()

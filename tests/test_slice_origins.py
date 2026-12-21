@@ -428,10 +428,10 @@ def test_label_seeds_are_newest_discogs_recordings_not_owned_label_tracks(harnes
     assert "owned" not in result["seed_to_origin"]
     assert not any(note["code"] == "S-N-LABEL-FEW" for note in result["notes"])
     assert next(params for provider, path, params in p.calls if path == "/labels/42/releases") == {
-        "sort": "year", "sort_order": "desc", "page": "1", "per_page": "20"}
+        "sort": "year", "sort_order": "desc", "page": "1", "per_page": "100"}
     assert any(params.get("q") == "Release Artist 6 Album 6" for _, _, params in p.calls)
     assert [(path, params) for provider, path, params in p.calls if provider == "discogs"] == [
-        ("/labels/42/releases", {"sort": "year", "sort_order": "desc", "page": "1", "per_page": "20"}),
+        ("/labels/42/releases", {"sort": "year", "sort_order": "desc", "page": "1", "per_page": "100"}),
         *[(f"/releases/{i}", {}) for i in (2, 3, 1, 4, 5, 6)]]
     linked = resolve(harness, [Point(point_id="link:label", kind="link", name="Sol Records",
                                      url="https://www.discogs.com/label/42-Sol-Records")])
